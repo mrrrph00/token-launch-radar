@@ -76,6 +76,13 @@ for (const name of shots) {
     process.stderr.write(`token radar: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`);
     process.exit(1);
   }
+  // Fail fast on an oversized screenshot instead of letting the dossier
+  // builder report it later with less context about which file is at fault.
+  const shotBytes = statSync(join(here, 'screenshots', name)).size;
+  if (shotBytes > SCREENSHOT_CAPS.max_bytes) {
+    process.stderr.write(`token radar: screenshots/${name} is ${shotBytes} bytes, over the ${SCREENSHOT_CAPS.max_bytes} byte cap\n`);
+    process.exit(1);
+  }
 }
 
 // The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
