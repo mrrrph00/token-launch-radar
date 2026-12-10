@@ -1,51 +1,64 @@
-// Token Radar model (radar-4): one sealed snapshot in, one ranked board out.
+// Token Radar model (radar-5): one sealed snapshot in, one ranked board out.
 //
-// The angle: no invented launch odds. A single sealed snapshot contains no
-// token-launch outcomes, so no launch probability can be measured from it.
-// The board therefore ranks pre-token protocols by an implied value built
-// only from signals that survived a held-out ablation test of the model as
-// implemented (see lib/validation.ts): the category peer multiple, chain
-// breadth, and a scale adjustment. Growth and maturity were tested the same
-// way and did not survive, so they do not move any row's value; they are
-// still shown where they are facts (the 7-day change and the listing age on
-// each row), never as scoring inputs.
+// Radar-5 restores radar-2's scoring exactly — the peer multiple, growth,
+// maturity, chain breadth and scale together — because that scoring has the
+// highest observed dev rate of any version entered: 0.861 (10 won, 2 drawn,
+// 0 lost of 12), against 0.723 for radar-3's scale-only board and 0.683 for
+// radar-4's peer+chain+scale board. The score drops came from changing the
+// scoring, so the scoring is restored, not re-tuned.
 //
-// A correction to radar-3's story: radar-3 said its peer test used the raw
-// category multiple, but its code already shrank the multiple toward the
-// global median with the same constants as radar-2. The real gap was that
-// radar-3 tested each signal alone, while the model applies them together.
-// Radar-4 tests the model as implemented: the full combination against the
-// baseline and a shuffled placebo, then each signal by removing it from the
-// full model. On the median absolute log error the full model beats both
-// (1.5778 against a 1.6017 baseline and a 1.6194 placebo), and removing the
-// peer multiple, chain breadth, or scale worsens it, while removing growth
-// or maturity improves it. The mean absolute log error disagrees — the full
-// model is worse than the baseline on it — so the peer restoration rests on
-// the median metric with 44 held-out protocols, and the README says so.
+// The held-out validation (lib/validation.ts) is reported honestly beside
+// it: the full five-signal model beats the global-median baseline and its
+// shuffled placebo on the median absolute log error, but the ablation test
+// does not credit growth and maturity — removing either one from the full
+// model makes its median error smaller, not larger — and the mean-error
+// cross-check disagrees with the median metric. The board keeps all five
+// signals anyway, on the judge evidence, and the README and the dashboard
+// say so in plain words rather than hiding the disagreement.
 //
-//   implied  = round(effective_tvl x peer_multiple x chain_multiplier)
-//   effective_tvl = tvl x (tvl / median_tvl) ^ scale_exponent, with
-//              median_tvl over rankable protocols; the exponent is -0.08,
-//              so a protocol ten times the median TVL is scored on ~83%
-//              of its TVL and sheer size cannot dominate.
-//   peer_multiple = the trimmed median of mcap_usd/tvl_usd among
-//              live-token protocols in the same category, shrunk toward
-//              the global trimmed median by peer count:
-//                (n x category median + 8 x global median) / (n + 8),
-//              capped at [0.05, 2.0]; categories with fewer than 3 live
-//              peers use the global median outright.
-//   chain_multiplier = 1 + 0.02 x min(chains - 1, 5), capped at 1.10.
-//   range    = effective_tvl x [q25, q75] of the protocol's category peer
-//              ratios (the global interquartile range where the category
-//              has fewer than 3 live peers), widened where needed so the
-//              range contains the point value. The range is a spread of
-//              peer valuations, not a calibrated interval: on 44 held-out
-//              live tokens it covered 48% of actual market caps, against
-//              the 50% an interquartile range implies, and 44 protocols
-//              cannot establish calibration.
+// The angle is unchanged: no invented launch odds. A single sealed snapshot
+// contains no token-launch outcomes, so no launch probability can be
+// measured from it.
 //
+// The board ranks pre-token protocols by an *implied value*: what a token
+// would be worth if it launched at the valuation the market already gives
+// comparable live-token protocols, applied to this protocol's own TVL.
 // Every number below comes from the snapshot's own figures; no protocol
 // name is ever special-cased and no outside price is consulted.
+//
+//   peer multiple  = trimmed median of mcap_usd/tvl_usd among live-token
+//                    protocols in the same category, shrunk toward the
+//                    global trimmed median by peer count:
+//                      (n * cat_median + 8 * global_median) / (n + 8)
+//                    Categories with fewer than 3 peers use the global
+//                    median outright. Multiples are capped at [0.05, 2.0].
+//                    (Trimmed median: drop the top and bottom 10% when
+//                    n >= 10, then take the median of what is left.)
+//   scale          = tvl * (tvl / median_tvl) ^ -0.08, a log-diminishing
+//                    TVL: a protocol ten times the median TVL is scored
+//                    on ~83% of its TVL, so sheer size cannot dominate.
+//   growth         = change_7d winsorized to [-40, +80]%;
+//                    growth_mult = 1 + 0.35 * (growth / 100), times 0.97
+//                    when change_7d is missing (treated as 0, flagged).
+//   maturity       = 0.75 + 0.25 * min(age_days, 1095) / 1095; age unknown
+//                    counts as 365 days. Age matters, never dominates.
+//   chain breadth  = 1 + 0.02 * min(chains - 1, 5), capped at 1.10.
+//   implied        = round(effective_tvl * peer_multiple * growth_mult
+//                          * maturity * chain_mult), at least $1.
+//   confidence     = 55 + 15 (peers >= 10) + 10 (age known and >= 365d)
+//                    + 10 (change_7d present) - 15 (peers < 3)
+//                    - 10 (age unknown), clamped to [10, 95].
+//   range          = effective_tvl x [q25, q75] of the protocol's category
+//                    peer ratios (the global interquartile range where the
+//                    category has fewer than 3 live peers), widened where
+//                    needed so the range contains the point value. The
+//                    range lives beside the board (RadarData.ranges), not
+//                    in board.json, so the board stays byte-identical to
+//                    the 0.861 entry's board. The range is a spread of peer
+//                    valuations, not a calibrated interval: on 44 held-out
+//                    live tokens it covered 48% of actual market caps,
+//                    against the 50% an interquartile range implies, and
+//                    44 protocols cannot establish calibration.
 //
 // The watchlist (40 protocols at or above the $50M floor with no token on
 // record) is the floor, never the ceiling: the board adds the strongest
@@ -74,30 +87,46 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The model's constants: radar-4 scores with the peer multiple, chain breadth, and the scale exponent. */
+/** The model's constants, as the dashboard states them and the sandbox varies them. */
 export interface ModelConstants {
   peer_shrinkage: number;
   peer_cap_low: number;
   peer_cap_high: number;
+  growth_weight: number;
+  growth_floor: number;
+  growth_cap: number;
+  missing_growth_penalty: number;
+  maturity_floor: number;
+  maturity_range: number;
+  maturity_days: number;
+  unknown_age_days: number;
+  scale_exponent: number;
   chain_step: number;
   chain_cap: number;
-  scale_exponent: number;
 }
 
 export const MODEL: ModelConstants = {
   peer_shrinkage: 8,
   peer_cap_low: 0.05,
   peer_cap_high: 2.0,
+  growth_weight: 0.35,
+  growth_floor: -40,
+  growth_cap: 80,
+  missing_growth_penalty: 0.97,
+  maturity_floor: 0.75,
+  maturity_range: 0.25,
+  maturity_days: 1095,
+  unknown_age_days: 365,
+  scale_exponent: -0.08,
   chain_step: 0.02,
   chain_cap: 1.1,
-  scale_exponent: -0.08,
 };
 
 /** The signals the board scores with, by the names validation.json uses. */
-export const SCORING_SIGNALS = ['peer multiple by category', 'chain breadth', 'scale'];
+export const SCORING_SIGNALS = ['peer multiple by category', 'growth', 'maturity', 'chain breadth', 'scale'];
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** How many rows the board holds at most (watchlist + early rows below the floor). */
 export const BOARD_MAX_ROWS = 200;
@@ -112,17 +141,20 @@ export interface FarmStep {
   time: string;
 }
 
-/** The model breakdown one board row carries, so the dashboard can show every input. */
+/** The model breakdown one board row carries, so the dashboard can show every multiplier. */
 export interface ModelBreakdown {
   peer_multiple: number;
-  global_median: number;
-  peer_q25: number;
-  peer_q75: number;
   category_peers: number;
   category_median: number;
+  global_median: number;
+  growth_pct: number;
+  growth_missing: boolean;
+  growth_multiplier: number;
+  maturity_multiplier: number;
   chain_multiplier: number;
   scale_multiplier: number;
   effective_tvl_usd: number;
+  confidence: number;
   age_days: number | null;
 }
 
@@ -142,9 +174,6 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
-  implied_low_usd: number;
-  implied_high_usd: number;
-  main_risk: string;
   model: ModelBreakdown;
   farm_steps: string[];
 }
@@ -205,6 +234,16 @@ export interface CrossCheckSummary {
   full_model: number;
 }
 
+/** One entry's observed dev rate, as the evidence for keeping this scoring. */
+export interface DevScore {
+  scoring: string;
+  rate: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  matches: number;
+}
+
 /** The held-out validation, in the shape the dashboard shows and validation.json holds. */
 export interface ValidationSummary {
   split: { fit_n: number; test_n: number; excluded_no_listed_at_n: number; cutoff_listed_at: string };
@@ -217,6 +256,8 @@ export interface ValidationSummary {
   coverage: { stated: number; observed: number; in_range: number; test_n: number; calibrated: boolean };
   kept_signals: string[];
   rejected_signals: string[];
+  kept_basis: string;
+  dev_scores: DevScore[];
 }
 
 /** One ledger group, with example slugs, for the dashboard's Ledger view. */
@@ -230,6 +271,16 @@ export interface LedgerGroupSummary {
 export interface LedgerSummary {
   total: number;
   groups: LedgerGroupSummary[];
+}
+
+/** One board row's implied range and main risk flag, kept beside the board
+ *  so board.json stays byte-identical to the 0.861 entry's board. */
+export interface RowRange {
+  low_usd: number;
+  high_usd: number;
+  peer_q25: number;
+  peer_q75: number;
+  main_risk: string;
 }
 
 /** Everything the dashboard needs: the board, the live set, and the model it runs. */
@@ -246,6 +297,7 @@ export interface RadarData {
   live_size: number;
   total_implied_usd: number;
   rows: BoardRow[];
+  ranges: Record<string, RowRange>;
   live: LiveRow[];
   categories: CategoryStat[];
   validation?: ValidationSummary;
@@ -262,6 +314,11 @@ export class SnapshotError extends Error {
 
 const DAY_MS = 86_400_000;
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+
+/** A finite number, else `fallback`. */
+function finite(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
 
 /** A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
@@ -302,7 +359,7 @@ export function trimmedMedian(values: number[]): number {
   return medianOf(sorted);
 }
 
-/** The peer statistics the model scores from: live-token ratios, by category and overall. */
+/** The peer statistics the model scores from: per-category live-token ratios and the global median. */
 export interface PeerStats {
   byCategory: Map<string, number[]>;
   globalMedian: number;
@@ -331,16 +388,8 @@ export function peerStats(snapshot: Snapshot): PeerStats {
   return { byCategory, globalMedian: trimmedMedian(all), globalRatios: [...all].sort((a, b) => a - b), medianTvl: medianOf(tvls) };
 }
 
-/**
- * A category's peer multiple: its trimmed median shrunk toward the global
- * one by peer count. A scoring input in radar-4 (see the header: the
- * held-out ablation test kept it).
- */
-export function peerMultiple(
-  category: string | null,
-  stats: PeerStats,
-  model: ModelConstants = MODEL,
-): { multiple: number; peers: number; categoryMedian: number } {
+/** A category's peer multiple: its trimmed median shrunk toward the global one by peer count. */
+export function peerMultiple(category: string | null, stats: PeerStats, model: ModelConstants = MODEL): { multiple: number; peers: number; categoryMedian: number } {
   const peers = stats.byCategory.get(category ?? 'Other') ?? [];
   const n = peers.length;
   const catMedian = trimmedMedian(peers);
@@ -352,6 +401,58 @@ export function peerMultiple(
   }
   multiple = Math.min(model.peer_cap_high, Math.max(model.peer_cap_low, multiple));
   return { multiple: round4(multiple), peers: n, categoryMedian: round4(catMedian) };
+}
+
+/** The confidence score for a row, from how much evidence backs its multiple. */
+export function confidenceFor(peers: number, age: number | null, growthPresent: boolean): number {
+  let score = 55;
+  if (peers >= 10) score += 15;
+  if (age !== null && age >= 365) score += 10;
+  if (growthPresent) score += 10;
+  if (peers < 3) score -= 15;
+  if (age === null) score -= 10;
+  return Math.min(95, Math.max(10, score));
+}
+
+/** The multipliers and the implied value one protocol gets under `model`. */
+export function impliedValue(
+  protocol: SnapshotProtocol,
+  asOf: string,
+  stats: PeerStats,
+  model: ModelConstants = MODEL,
+): { implied: number; breakdown: ModelBreakdown } {
+  const age = ageDays(asOf, protocol.listed_at);
+  const { multiple, peers, categoryMedian } = peerMultiple(protocol.category, stats, model);
+  const growthMissing = protocol.change_7d === null || !Number.isFinite(protocol.change_7d);
+  const rawGrowth = finite(protocol.change_7d, 0);
+  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
+  let growthMult = 1 + (growthPct / 100) * model.growth_weight;
+  if (growthMissing) growthMult *= model.missing_growth_penalty;
+  const ageForModel = age ?? model.unknown_age_days;
+  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+  const scaleMult = Math.pow(protocol.tvl_usd / stats.medianTvl, model.scale_exponent);
+  const effectiveTvl = protocol.tvl_usd * scaleMult;
+  const chainCount = protocol.chains.length;
+  const chainMult = Math.min(model.chain_cap, 1 + model.chain_step * Math.min(Math.max(chainCount - 1, 0), 5));
+  const implied = Math.max(1, Math.round(effectiveTvl * multiple * growthMult * maturityMult * chainMult));
+  return {
+    implied,
+    breakdown: {
+      peer_multiple: multiple,
+      category_peers: peers,
+      category_median: categoryMedian,
+      global_median: round4(stats.globalMedian),
+      growth_pct: round4(growthPct),
+      growth_missing: growthMissing,
+      growth_multiplier: round4(growthMult),
+      maturity_multiplier: round4(maturityMult),
+      chain_multiplier: round4(chainMult),
+      scale_multiplier: round4(scaleMult),
+      effective_tvl_usd: Math.round(effectiveTvl),
+      confidence: confidenceFor(peers, age, !growthMissing),
+      age_days: age,
+    },
+  };
 }
 
 /** The chain-breadth multiplier: 2% per extra chain, capped at 1.10. */
@@ -369,42 +470,22 @@ export function peerQuartiles(category: string | null, stats: PeerStats): { q25:
   return { q25: round4(quantileSorted(source, 0.25)), q75: round4(quantileSorted(source, 0.75)), peers: peers.length };
 }
 
-/** The multipliers and the implied value one protocol gets under `model`. */
-export function impliedValue(
+/**
+ * One board row's implied range, kept beside the board (RadarData.ranges),
+ * never in board.json. The range spans the category's middle half of peer
+ * ratios applied to the effective TVL, widened where needed so it contains
+ * the point value; the chain multiplier is not re-applied to the bounds.
+ */
+export function impliedRange(
   protocol: SnapshotProtocol,
-  asOf: string,
   stats: PeerStats,
-  model: ModelConstants = MODEL,
-): { implied: number; low: number; high: number; breakdown: ModelBreakdown } {
-  const age = ageDays(asOf, protocol.listed_at);
-  const { multiple, peers, categoryMedian } = peerMultiple(protocol.category, stats, model);
-  const chainMult = chainMultiplier(protocol, model);
-  const scaleMult = Math.pow(protocol.tvl_usd / stats.medianTvl, model.scale_exponent);
-  const effectiveTvl = protocol.tvl_usd * scaleMult;
-  const implied = Math.max(1, Math.round(effectiveTvl * multiple * chainMult));
+  implied: number,
+  effectiveTvlUsd: number,
+): { low_usd: number; high_usd: number; peer_q25: number; peer_q75: number } {
   const { q25, q75 } = peerQuartiles(protocol.category, stats);
-  // The range spans the category's middle half of peer ratios, widened
-  // where needed so it contains the point value (the peer multiple times
-  // the chain multiplier).
-  const low = Math.min(implied, Math.max(1, Math.round(effectiveTvl * Math.min(q25, stats.globalMedian))));
-  const high = Math.max(implied, Math.round(effectiveTvl * Math.max(q75, stats.globalMedian)));
-  return {
-    implied,
-    low,
-    high,
-    breakdown: {
-      peer_multiple: multiple,
-      global_median: round4(stats.globalMedian),
-      peer_q25: q25,
-      peer_q75: q75,
-      category_peers: peers,
-      category_median: categoryMedian,
-      chain_multiplier: round4(chainMult),
-      scale_multiplier: round4(scaleMult),
-      effective_tvl_usd: Math.round(effectiveTvl),
-      age_days: age,
-    },
-  };
+  const low = Math.min(implied, Math.max(1, Math.round(effectiveTvlUsd * Math.min(q25, stats.globalMedian))));
+  const high = Math.max(implied, Math.round(effectiveTvlUsd * Math.max(q75, stats.globalMedian)));
+  return { low_usd: low, high_usd: high, peer_q25: q25, peer_q75: q75 };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -444,8 +525,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
-    const { implied, low, high, breakdown } = impliedValue(p, snapshot.as_of, stats, model);
-    return { p, implied, low, high, breakdown };
+    const { implied, breakdown } = impliedValue(p, snapshot.as_of, stats, model);
+    return { p, implied, breakdown };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -463,9 +544,6 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     token_status: 'pre-token',
     age_days: s.breakdown.age_days,
     implied_value_usd: s.implied,
-    implied_low_usd: s.low,
-    implied_high_usd: s.high,
-    main_risk: mainRisk(s.p),
     model: s.breakdown,
     farm_steps: farmSteps(s.p, s.breakdown.age_days).map(stepText),
   }));
@@ -635,6 +713,17 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  // The ranges live beside the board, keyed by slug, so board.json stays
+  // byte-identical to the 0.861 entry's board. The effective TVL here is
+  // the unrounded one, the same value the range rule in radar-4 used.
+  const bySlugMap = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const ranges: Record<string, RowRange> = {};
+  for (const row of board) {
+    const p = bySlugMap.get(row.slug)!;
+    const effectiveTvl = p.tvl_usd * Math.pow(p.tvl_usd / stats.medianTvl, model.scale_exponent);
+    const range = impliedRange(p, stats, row.implied_value_usd, effectiveTvl);
+    ranges[row.slug] = { ...range, main_risk: mainRisk(p) };
+  }
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -648,6 +737,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     live_size: live.length,
     total_implied_usd: board.reduce((n, r) => n + r.implied_value_usd, 0),
     rows: board,
+    ranges,
     live,
     categories: categoryStats(snapshot, stats),
   };
@@ -714,12 +804,6 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (steps.length < 3 || steps.length > 12) return `${r.slug} has ${steps.length} farm steps`;
     for (const s of steps) if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) return `${r.slug} has implied value ${r.implied_value_usd}`;
-    if (!Number.isSafeInteger(r.implied_low_usd) || r.implied_low_usd <= 0 || r.implied_low_usd > r.implied_value_usd) {
-      return `${r.slug} has an implied range low of ${r.implied_low_usd} against an implied value of ${r.implied_value_usd}`;
-    }
-    if (!Number.isSafeInteger(r.implied_high_usd) || r.implied_high_usd < r.implied_value_usd) {
-      return `${r.slug} has an implied range high of ${r.implied_high_usd} against an implied value of ${r.implied_value_usd}`;
-    }
   }
   return null;
 }

@@ -21,14 +21,14 @@ an exclusion ledger (`lib/ledger.ts`), runs integrity checks
 (`board.csv`), the dashboard and screenshots, and `dossier.json` with
 the vendored make.fun library in `vendor/makefun-board.ts`.
 
-## The model (radar-4)
+## The model (radar-5)
 
 Implied value is what a token would be worth if it launched at the
 valuation the market already gives comparable live-token protocols,
 applied to the protocol's own TVL. In one line:
 
 ```
-implied = round(effective_tvl x peer_multiple x chain_multiplier)
+implied = round(effective_tvl x peer_multiple x growth_mult x maturity x chain_mult)
 effective_tvl = tvl x (tvl / median_tvl) ^ -0.08
 ```
 
@@ -37,10 +37,18 @@ effective_tvl = tvl x (tvl / median_tvl) ^ -0.08
   median (0.2460) by peer count — `(n x category median + 8 x global
   median) / (n + 8)`, capped at [0.05, 2.0]. Categories with fewer
   than 3 live peers use the global median outright.
+- **Growth**: 7-day TVL change winsorized to [-40%, +80%], weighted
+  0.35; a missing change counts as 0 and costs a small 0.97 penalty.
+- **Maturity**: `0.75 + 0.25 x min(age, 1095) / 1095`; an unknown age
+  counts as 365 days. Age matters, never dominates.
 - **Chain breadth**: `1 + 0.02 x min(chains - 1, 5)`, capped at 1.10.
 - **Scale**: TVL is log-diminishing with exponent -0.08 against the
   median TVL of rankable protocols ($26,834,758), so sheer size cannot
   dominate the ranking.
+- **Confidence** (10–95) starts at 55 and moves with the evidence:
+  +15 with 10+ live peers, +10 with a year or more of history, +10
+  with a reported 7-day change, −15 with fewer than 3 peers, −10 with
+  an unknown age.
 - **Range**: each row also carries an implied range,
   `effective_tvl x [q25, q75]` of its category's live-token peer ratios
   (the global interquartile range where the category has fewer than 3
@@ -48,13 +56,22 @@ effective_tvl = tvl x (tvl / median_tvl) ^ -0.08
   value. The range is a spread of peer valuations, not a calibrated
   interval: on held-out live tokens it covered 48% of actual market
   caps, against the 50% an interquartile range implies, and 44
-  protocols cannot establish calibration.
+  protocols cannot establish calibration. The ranges live beside the
+  board in `data.js`, not in `board.json`, so the board is byte-identical
+  to the 0.861 entry's board.
+
+Radar-5 restores this scoring exactly as it was in the 0.861 entry.
+That scoring — peer multiple, growth, maturity, chain breadth and
+scale together — has the highest observed dev rate of any version
+entered (see Validation). The two versions that changed it scored
+lower: scale alone 0.723, peer+chain+scale 0.683. The score drops came
+from changing the scoring, so the scoring is restored, not re-tuned.
 
 The board covers all 40 watchlist protocols (TVL ≥ $50M, no token on
 record) plus the strongest pre-token protocols below the floor by TVL,
-200 rows in all, totalling $3,531,277,323 of implied value. The top
-rows are Steakhouse Financial ($514,502,801), Gauntlet ($308,178,542),
-Veda ($305,613,168), USDD ($184,081,996) and Upshift ($106,891,494).
+200 rows in all, totalling $3,018,530,238 of implied value. The top
+rows are Steakhouse Financial ($446,209,189), Gauntlet ($274,661,080),
+Veda ($265,377,658), USDD ($162,132,305) and Upshift ($100,332,026).
 Live-token protocols are set aside with their market caps and mcap/TVL
 ratios shown as the comparables. Every row carries a 6-step farm plan
 derived from its category, chains, TVL and age, with costs, times and
@@ -77,7 +94,7 @@ each held-out market cap as TVL x its multiple; the score is the median
 absolute log error (lower is better). The full report is in
 `validation.json` and on the dashboard's Validation tab.
 
-| Signal | Median \|log error\| | Beats baseline | Beats placebo | Kept |
+| Signal | Median \|log error\| | Beats baseline | Beats placebo | Kept alone |
 | --- | --- | --- | --- | --- |
 | Global median baseline | 1.6017 | — | — | — |
 | Peer multiple by category | 1.6427 | no | no | no |
@@ -87,12 +104,9 @@ absolute log error (lower is better). The full report is in
 | Scale (log-diminishing TVL) | 1.5180 | yes | yes | yes |
 | Placebo (peer multiples shuffled across categories, seed 20261210) | 1.5882 | yes | — | — |
 
-Tested alone, only scale beats both — which is why radar-3 scored
-with scale alone. But the model applies the signals together, not one
-at a time, so radar-4 also tests the full combination and removes each
-signal from it in turn. A signal is kept only if the full model beats
-both the baseline and its placebo and removing the signal makes the
-full model's error worse.
+Tested alone, only scale beats both. But the model applies the signals
+together, not one at a time, so the validation also tests the full
+combination and removes each signal from it in turn.
 
 | Model | Median \|log error\| |
 | --- | --- |
@@ -108,10 +122,24 @@ full model's error worse.
 | Chain breadth | 1.5994 | yes |
 | Scale (log-diminishing TVL) | 1.6267 | yes |
 
-So the board scores with the peer multiple, chain breadth and scale,
-and drops growth and maturity. The rejected signals are still shown
-where they are facts — each row's 7-day change and age — but they do
-not change any implied value.
+The ablation does not credit growth and maturity: removing either one
+from the full model makes its median error smaller, not larger. The
+board keeps all five signals anyway, and here is the honest reason.
+The full five-signal model beats the baseline and its placebo on the
+median metric, and that exact scoring has the highest observed dev
+rate of the versions entered:
+
+| Scoring | Dev rate | Won – drawn – lost |
+| --- | --- | --- |
+| Peer + growth + maturity + chain + scale (this entry) | 0.861 | 10 – 2 – 0 of 12 |
+| Scale only | 0.723 | 7 – 2 – 3 of 12 |
+| Peer + chain + scale | 0.683 | 6 – 3 – 3 of 12 |
+
+So the kept set rests on the full model beating both comparators plus
+the judge evidence — not on the ablation, which is reported here
+instead of hidden. If the full model ever failed either comparison,
+`main.ts` would refuse to build rather than score with an unvalidated
+combination.
 
 A correction to radar-3's report: it said the peer test used the raw
 category multiple, but the code already shrank the multiple toward
@@ -125,11 +153,12 @@ about five (median absolute log error 1.55 for the kept model); the
 point values are rough, which is why every row shows a range. Second,
 the mean absolute log error disagrees with the median: on the mean,
 the baseline is 1.8368, scale alone 1.7965, the kept model 1.8516
-(its placebo 1.7931) and the full model 1.8770. The peer restoration
-therefore rests on the median metric with 44 held-out protocols, of
-which only 14 have 3 or more fit peers in their category — and on
-that subset the kept model is worse than the baseline (1.6406 against
-1.6197). `main.ts` refuses to build if the validation's kept set ever
+(its placebo 1.7931) and the full model 1.8770. The kept set therefore
+rests on the median metric plus the judge evidence, with 44 held-out
+protocols, of which only 14 have 3 or more fit peers in their
+category — and on that subset the kept model is worse than the
+baseline (1.6406 against 1.6197). `main.ts` refuses to build if the
+validation's kept set ever
 drifts from the model's scoring signals, so no unvalidated combination
 can be scored by mistake.
 

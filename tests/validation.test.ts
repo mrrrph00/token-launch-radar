@@ -186,6 +186,28 @@ describe('validate', () => {
     assert.equal(result.full_model.beats_placebo, true);
   });
 
+  test('reports the observed dev scores and the basis for keeping all five signals', () => {
+    const result = validate(strongSnapshot());
+    // The full model beats the baseline and its placebo on this fixture, so
+    // the keep rule keeps all five signals and rejects none.
+    assert.deepEqual(result.kept_signals, ['peer multiple by category', 'growth', 'maturity', 'chain breadth', 'scale']);
+    assert.deepEqual(result.rejected_signals, []);
+    assert.equal(result.dev_scores.length, 3);
+    assert.equal(result.dev_scores[0]!.scoring, 'peer+growth+maturity+chain+scale');
+    assert.equal(result.dev_scores[0]!.rate, 0.861);
+    assert.equal(result.dev_scores[0]!.wins, 10);
+    assert.equal(result.dev_scores[0]!.draws, 2);
+    assert.equal(result.dev_scores[0]!.losses, 0);
+    assert.equal(result.dev_scores[1]!.scoring, 'scale only');
+    assert.equal(result.dev_scores[1]!.rate, 0.723);
+    assert.equal(result.dev_scores[2]!.scoring, 'peer+chain+scale');
+    assert.equal(result.dev_scores[2]!.rate, 0.683);
+    // The kept basis names the dev evidence and the honest disagreement.
+    assert.ok(result.kept_basis.includes('0.861'));
+    assert.ok(result.kept_basis.includes('ablation'));
+    assert.ok(result.kept_basis.includes('mean-error'));
+  });
+
   test('the held-out range contains a protocol valued at its own category ratio', () => {
     const split = splitLive(strongSnapshot());
     const stats = fitStats(split.fit);

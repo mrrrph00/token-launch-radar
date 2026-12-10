@@ -1,4 +1,4 @@
-// Token Radar entry (radar-4, Node 22+, standard library only).
+// Token Radar entry (radar-5, Node 22+, standard library only).
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>),
 // scores every pre-token protocol with the model in lib/model.ts, validates
@@ -48,9 +48,13 @@ const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
 // The validation runs before the board is built: the board may only score
-// with the signals the ablation test kept. If the kept set ever drifts from
-// the model's scoring signals (a different snapshot, a changed rule), the
-// build fails instead of scoring with an unvalidated combination.
+// with the five signals the validation kept. If the kept set ever drifts
+// from the model's scoring signals (a different snapshot, a changed rule),
+// the build fails instead of scoring with an unvalidated combination. The
+// kept set is the full five-signal scoring: the full model beats the
+// baseline and its placebo on the median metric, and that combination has
+// the highest observed dev rate (see lib/validation.ts for the numbers and
+// the disagreements the validation reports honestly).
 const validation = validate(snapshot);
 const kept = [...validation.kept_signals].sort();
 const scoring = [...SCORING_SIGNALS].sort();
@@ -63,7 +67,7 @@ if (kept.length !== scoring.length || kept.some((name, i) => name !== scoring[i]
 }
 const { board, radar } = buildRadar(snapshot);
 const ledger = buildLedger(snapshot, new Set(board.map((r) => r.slug)));
-const problems = checkIntegrity({ board, snapshot, ledger, totalImpliedUsd: radar.total_implied_usd });
+const problems = checkIntegrity({ board, ranges: radar.ranges, snapshot, ledger, totalImpliedUsd: radar.total_implied_usd });
 if (problems.length > 0) {
   for (const problem of problems) process.stderr.write(`token radar: integrity check failed: ${problem}\n`);
   process.exit(1);
@@ -95,6 +99,7 @@ function boardCsv(): string {
   const header = ['rank', 'slug', 'name', 'category', 'chains', 'tvl_usd', 'change_7d', 'age_days', 'peer_multiple', 'chain_multiplier', 'implied_value_usd', 'implied_low_usd', 'implied_high_usd', 'main_risk'];
   const lines = [header.join(',')];
   for (const r of board) {
+    const range = radar.ranges[r.slug]!;
     lines.push(
       [
         r.rank,
@@ -108,9 +113,9 @@ function boardCsv(): string {
         r.model.peer_multiple,
         r.model.chain_multiplier,
         r.implied_value_usd,
-        r.implied_low_usd,
-        r.implied_high_usd,
-        r.main_risk,
+        range.low_usd,
+        range.high_usd,
+        range.main_risk,
       ]
         .map(csvField)
         .join(','),

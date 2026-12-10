@@ -1,17 +1,19 @@
-/* Token Radar theme: one palette, two radii, system type. Light by default,
-   dark when the reader's system asks for it. No framework, no network. */
+/* Token Radar theme: warm ivory, deep ink, one muted brass accent, muted
+   slate for secondary text and borders. Light by default, dark when the
+   reader's system asks for it. No framework, no network. */
 :root {
-  --canvas: #eef1ec;
-  --surface: #ffffff;
-  --surface-2: #f6f8f5;
-  --ink: #17211b;
-  --muted: #5c6d63;
-  --border: #d6dfd8;
-  --accent: #0b6b4a;
-  --accent-soft: #e2f2ea;
-  --negative: #b23b2e;
-  --warn: #8a5a00;
-  --warn-bg: #fdf3dd;
+  --canvas: #f7f2e7;
+  --surface: #fffdf7;
+  --surface-2: #f1e9d8;
+  --ink: #221d15;
+  --muted: #6f6a5c;
+  --border: #ddd3bd;
+  --accent: #7d6118;
+  --accent-soft: #f0e7cf;
+  --positive: #5d6f4e;
+  --negative: #8c3d38;
+  --warn: #7d6118;
+  --warn-bg: #f6eeda;
   --radius: 10px;
   --radius-lg: 16px;
   --font-body: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -19,17 +21,18 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --canvas: #121814;
-    --surface: #1b231e;
-    --surface-2: #232d26;
-    --ink: #e8efe9;
-    --muted: #a3b3a8;
-    --border: #35423a;
-    --accent: #4cc39a;
-    --accent-soft: #1d332a;
-    --negative: #f08a7d;
-    --warn: #e8b64c;
-    --warn-bg: #33291a;
+    --canvas: #171410;
+    --surface: #221d17;
+    --surface-2: #2c261d;
+    --ink: #f2ead9;
+    --muted: #a89d87;
+    --border: #3d3527;
+    --accent: #c9a45c;
+    --accent-soft: #33291a;
+    --positive: #9db08a;
+    --negative: #d08a7e;
+    --warn: #c9a45c;
+    --warn-bg: #2a2318;
   }
 }
 * { box-sizing: border-box; }
@@ -83,7 +86,7 @@ tbody tr[data-selected="true"] { background: var(--accent-soft); }
 .name { display: grid; gap: 2px; }
 .name b { font-weight: 600; }
 .sub { color: var(--muted); font-size: 12px; }
-.pos { color: var(--accent); }
+.pos { color: var(--positive); }
 .neg { color: var(--negative); }
 .bar { width: 110px; height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; }
 .bar i { display: block; height: 100%; background: var(--accent); }
@@ -103,7 +106,7 @@ tbody tr[data-selected="true"] { background: var(--accent-soft); }
 .button { min-height: 38px; padding: 0 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 .button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .detail { position: fixed; top: 0; right: 0; bottom: 0; width: min(560px, 94vw); z-index: 10; margin: 0 0 0 auto; max-height: 100%; background: var(--surface); border: 0; border-left: 1px solid var(--border); padding: 24px; overflow-y: auto; }
-.detail::backdrop { background: rgba(20, 30, 24, 0.35); }
+.detail::backdrop { background: rgba(34, 29, 21, 0.4); }
 .detail-head { display: flex; align-items: start; justify-content: space-between; gap: 16px; }
 .close { flex: none; min-width: 32px; min-height: 32px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 .detail h2 { margin-top: 4px; }

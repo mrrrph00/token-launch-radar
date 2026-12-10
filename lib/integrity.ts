@@ -4,7 +4,7 @@
 // means the value was never written: TODO, TBD, lorem, XXX or placeholder.
 import { boardIssue } from './model.ts';
 import { ledgerIssue } from './ledger.ts';
-import type { BoardRow, Snapshot } from './model.ts';
+import type { BoardRow, RowRange, Snapshot } from './model.ts';
 import type { Ledger } from './ledger.ts';
 
 const PLACEHOLDER = /TODO|TBD|lorem|XXX|placeholder/i;
@@ -12,11 +12,12 @@ const PLACEHOLDER = /TODO|TBD|lorem|XXX|placeholder/i;
 /** Every integrity problem in a build, or an empty list. */
 export function checkIntegrity(args: {
   board: BoardRow[];
+  ranges: Record<string, RowRange>;
   snapshot: Snapshot;
   ledger: Ledger;
   totalImpliedUsd: number;
 }): string[] {
-  const { board, snapshot, ledger, totalImpliedUsd } = args;
+  const { board, ranges, snapshot, ledger, totalImpliedUsd } = args;
   const problems: string[] = [];
   const gateIssue = boardIssue(board, snapshot);
   if (gateIssue !== null) problems.push(gateIssue);
@@ -35,16 +36,21 @@ export function checkIntegrity(args: {
   for (const r of board) {
     if (!r.name || r.name.trim().length === 0) problems.push(`${r.slug} has an empty name`);
     if (PLACEHOLDER.test(r.name)) problems.push(`${r.slug} has a placeholder name: ${r.name}`);
-    if (!r.main_risk || r.main_risk.trim().length === 0) problems.push(`${r.slug} has no main risk flag`);
-    if (PLACEHOLDER.test(r.main_risk)) problems.push(`${r.slug} has a placeholder risk flag`);
+    const range = ranges[r.slug];
+    if (range === undefined) {
+      problems.push(`${r.slug} has no implied range`);
+      continue;
+    }
+    if (!range.main_risk || range.main_risk.trim().length === 0) problems.push(`${r.slug} has no main risk flag`);
+    if (PLACEHOLDER.test(range.main_risk)) problems.push(`${r.slug} has a placeholder risk flag`);
     for (const step of r.farm_steps) {
       if (PLACEHOLDER.test(step)) problems.push(`${r.slug} has a placeholder farm step: ${step.slice(0, 60)}`);
       if (step.trim().length === 0) problems.push(`${r.slug} has an empty farm step`);
     }
-    if (r.implied_low_usd > r.implied_value_usd) {
+    if (range.low_usd > r.implied_value_usd) {
       problems.push(`${r.slug} has an implied range low above its implied value`);
     }
-    if (r.implied_high_usd < r.implied_value_usd) {
+    if (range.high_usd < r.implied_value_usd) {
       problems.push(`${r.slug} has an implied range high below its implied value`);
     }
   }

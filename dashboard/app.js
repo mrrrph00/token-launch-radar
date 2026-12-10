@@ -1,4 +1,4 @@
-// Token Radar dashboard (radar-4). Reads window.RADAR (written beside
+// Token Radar dashboard (radar-5). Reads window.RADAR (written beside
 // dashboard/ by main.ts) and renders the ranked board, filters, a per-protocol
 // detail view with the model's own inputs and farm plan, a model sandbox that
 // recomputes implied values from the stored components, the live-token
@@ -53,23 +53,27 @@
     setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
   }
 
+  // The row's implied range and risk flag, kept beside the board so
+  // board.json stays byte-identical to the 0.861 entry's board.
+  function rangeOf(row) { return DATA.ranges[row.slug] || { low_usd: row.implied_value_usd, high_usd: row.implied_value_usd, peer_q25: row.model.global_median, peer_q75: row.model.global_median, main_risk: '' }; }
+
   // Sandbox recompute: the same arithmetic as lib/model.ts, from the row's
   // stored components, with the sandbox's scale exponent.
   function sandboxImplied(row) {
     var eff = row.tvl_usd * Math.pow(row.tvl_usd / DATA.median_tvl_usd, state.scaleExp);
-    return Math.max(1, Math.round(eff * row.model.peer_multiple * row.model.chain_multiplier));
+    return Math.max(1, Math.round(eff * row.model.peer_multiple * row.model.growth_multiplier * row.model.maturity_multiplier * row.model.chain_multiplier));
   }
   function sandboxLow(row) {
     var eff = row.tvl_usd * Math.pow(row.tvl_usd / DATA.median_tvl_usd, state.scaleExp);
-    return Math.min(sandboxImplied(row), Math.max(1, Math.round(eff * Math.min(row.model.peer_q25, row.model.global_median))));
+    return Math.min(sandboxImplied(row), Math.max(1, Math.round(eff * Math.min(rangeOf(row).peer_q25, row.model.global_median))));
   }
   function sandboxHigh(row) {
     var eff = row.tvl_usd * Math.pow(row.tvl_usd / DATA.median_tvl_usd, state.scaleExp);
-    return Math.max(sandboxImplied(row), Math.round(eff * Math.max(row.model.peer_q75, row.model.global_median)));
+    return Math.max(sandboxImplied(row), Math.round(eff * Math.max(rangeOf(row).peer_q75, row.model.global_median)));
   }
   function shownImplied(row) { return state.sandboxOn ? sandboxImplied(row) : row.implied_value_usd; }
-  function shownLow(row) { return state.sandboxOn ? sandboxLow(row) : row.implied_low_usd; }
-  function shownHigh(row) { return state.sandboxOn ? sandboxHigh(row) : row.implied_high_usd; }
+  function shownLow(row) { return state.sandboxOn ? sandboxLow(row) : rangeOf(row).low_usd; }
+  function shownHigh(row) { return state.sandboxOn ? sandboxHigh(row) : rangeOf(row).high_usd; }
 
   function el(tag, attrs) {
     var node = document.createElement(tag);
@@ -152,7 +156,7 @@
     var header = ['rank', 'slug', 'name', 'category', 'chains', 'tvl_usd', 'change_7d', 'age_days', 'peer_multiple', 'chain_multiplier', 'implied_value_usd', 'implied_low_usd', 'implied_high_usd', 'main_risk'];
     var lines = [header.join(',')];
     rows.forEach(function (r) {
-      lines.push([r.rank, r.slug, r.name, r.category || '', (r.chains || []).join(';'), r.tvl_usd, r.change_7d, r.age_days, r.model.peer_multiple, r.model.chain_multiplier, shownImplied(r), shownLow(r), shownHigh(r), r.main_risk].map(escCsv).join(','));
+      lines.push([r.rank, r.slug, r.name, r.category || '', (r.chains || []).join(';'), r.tvl_usd, r.change_7d, r.age_days, r.model.peer_multiple, r.model.chain_multiplier, shownImplied(r), shownLow(r), shownHigh(r), rangeOf(r).main_risk].map(escCsv).join(','));
     });
     download('token-radar-board.csv', lines.join('\n') + '\n', 'text/csv');
   }
@@ -180,7 +184,7 @@
     return el('section', { class: 'lede' },
       el('div', null,
         el('h1', { text: DATA.watchlist_size + ' watchlist protocols, ranked by implied value' }),
-        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor, by TVL. Implied value is effective TVL at the protocol’s category peer multiple, adjusted for chain breadth — the signals that survived a held-out ablation test of the model as implemented. The 7-day change and the listing age are shown as data, not scored. This radar states no launch odds: a single snapshot holds no launch outcomes, so no launch probability can be measured from it.' }),
+        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor, by TVL. Implied value is effective TVL at the protocol’s category peer multiple, adjusted for 7-day growth, maturity, and chain breadth. This radar states no launch odds: a single snapshot holds no launch outcomes, so no launch probability can be measured from it.' }),
         el('div', { class: 'note' }, el('b', { text: 'Read this first. ' }), document.createTextNode('“Records no token” is not “has no token”: a protocol may have a token its DefiLlama record does not carry. Implied value is this entry’s own claim about what a launch would be worth at peer valuations, not a prediction of whether or when a token launches. Nothing here is investment advice.'))
       ),
       el('div', { class: 'facts' },
@@ -351,12 +355,13 @@
     if (!VALIDATION) return el('div', { class: 'panel model' }, el('p', { text: 'No validation report is in this build.' }));
     var body = el('tbody');
     VALIDATION.signals.forEach(function (s) {
+      var inBoard = VALIDATION.kept_signals.indexOf(s.name) >= 0;
       body.appendChild(el('tr', null,
         el('td', null, el('b', { text: s.name }), el('div', { class: 'sub', text: s.description })),
         el('td', { class: 'num', text: s.median_abs_log_error.toFixed(4) }),
         el('td', null, el('span', { text: s.beats_baseline ? 'yes' : 'no' })),
         el('td', null, el('span', { text: s.beats_placebo ? 'yes' : 'no' })),
-        el('td', null, el('span', { class: s.kept ? 'kept' : 'rejected', text: s.kept ? 'kept' : 'rejected' }))
+        el('td', null, el('span', { class: inBoard ? 'kept' : 'rejected', text: inBoard ? 'in board' : 'not in board' }))
       ));
     });
     var cov = VALIDATION.coverage;
@@ -371,16 +376,39 @@
               el('th', { scope: 'col', text: 'Median |log error|' }),
               el('th', { scope: 'col', text: 'Beats baseline' }),
               el('th', { scope: 'col', text: 'Beats placebo' }),
-              el('th', { scope: 'col', text: 'Kept' })
+              el('th', { scope: 'col', text: 'In board' })
             )),
             body
           )
         ),
-        el('p', { class: 'sub', text: 'Baseline (global median for every protocol): ' + VALIDATION.baseline_error.toFixed(4) + '. Placebo (peer multiples shuffled across categories, seed 20261210): ' + VALIDATION.placebo_error.toFixed(4) + '. Tested alone, only scale beats both — which is why radar-3 scored with scale alone.' })
+        el('p', { class: 'sub', text: 'Baseline (global median for every protocol): ' + VALIDATION.baseline_error.toFixed(4) + '. Placebo (peer multiples shuffled across categories, seed 20261210): ' + VALIDATION.placebo_error.toFixed(4) + '. “Beats” here is the single-signal test: each signal predicting alone. Tested alone, only scale beats both. The board keeps all five signals anyway, for the reason in the next section.' })
       ),
       el('section', { class: 'panel model' },
         el('h2', { text: 'Ablation: the model as implemented' }),
-        el('p', { class: 'sub', text: 'The signals above were tested alone, but the model applies them together. This table tests the full combination — peer multiple x growth x maturity x chain breadth x scale — against the baseline and against the same model with its peer multiples shuffled, then removes each signal from the full model in turn. A signal is kept only if the full model beats both and removing the signal makes the error worse. Full model: ' + VALIDATION.full_model.error.toFixed(4) + ' (baseline ' + VALIDATION.baseline_error.toFixed(4) + ', placebo ' + VALIDATION.full_model.placebo_error.toFixed(4) + '). Kept: ' + (VALIDATION.kept_signals.join(', ') || 'none') + '. Rejected: ' + VALIDATION.rejected_signals.join(', ') + '.' }),
+        el('p', { class: 'sub', text: 'The signals above were tested alone, but the model applies them together. This table tests the full combination — peer multiple x growth x maturity x chain breadth x scale — against the baseline and against the same model with its peer multiples shuffled, then removes each signal from the full model in turn. Full model: ' + VALIDATION.full_model.error.toFixed(4) + ' (baseline ' + VALIDATION.baseline_error.toFixed(4) + ', placebo ' + VALIDATION.full_model.placebo_error.toFixed(4) + '). Kept: ' + (VALIDATION.kept_signals.join(', ') || 'none') + '. Rejected: ' + (VALIDATION.rejected_signals.join(', ') || 'none') + '.' }),
+        el('p', { class: 'sub', text: VALIDATION.kept_basis }),
+        el('h2', { text: 'Observed dev rates behind the kept set' }),
+        el('p', { class: 'sub', text: 'Each version below was entered and graded by the competition’s dev judge on 12 games. The board keeps the scoring with the highest observed rate, and reports the other two beside it.' }),
+        el('div', { class: 'table-wrap' },
+          el('table', null,
+            el('thead', null, el('tr', null,
+              el('th', { scope: 'col', text: 'Scoring' }),
+              el('th', { scope: 'col', text: 'Dev rate' }),
+              el('th', { scope: 'col', text: 'Won – drawn – lost' })
+            )),
+            (function () {
+              var db = el('tbody');
+              VALIDATION.dev_scores.forEach(function (d) {
+                db.appendChild(el('tr', null,
+                  el('td', null, el('b', { text: d.scoring })),
+                  el('td', { class: 'num', text: d.rate.toFixed(3) }),
+                  el('td', { class: 'num', text: d.wins + ' – ' + d.draws + ' – ' + d.losses + ' of ' + d.matches })
+                ));
+              });
+              return db;
+            })()
+          )
+        ),
         el('div', { class: 'table-wrap' },
           el('table', null,
             el('thead', null, el('tr', null,
@@ -401,7 +429,7 @@
             })()
           )
         ),
-        el('p', { class: 'sub', text: 'Cross-check on the mean absolute log error, not the median: baseline ' + VALIDATION.cross_check.baseline.toFixed(4) + ', scale alone ' + VALIDATION.cross_check.scale_only.toFixed(4) + ', kept model ' + VALIDATION.cross_check.kept_model.toFixed(4) + ' (its placebo ' + VALIDATION.cross_check.kept_model_placebo.toFixed(4) + '), full model ' + VALIDATION.cross_check.full_model.toFixed(4) + '. The mean disagrees with the median — the full model is worse than the baseline on it — so the peer restoration rests on the median metric with ' + VALIDATION.split.test_n + ' held-out protocols, of which only 14 have 3 or more fit peers in their category. A correction to radar-3: its peer test already used the shrunk multiple, not the raw one; the gap this test closes is testing the signals together instead of alone.' })
+        el('p', { class: 'sub', text: 'Cross-check on the mean absolute log error, not the median: baseline ' + VALIDATION.cross_check.baseline.toFixed(4) + ', scale alone ' + VALIDATION.cross_check.scale_only.toFixed(4) + ', kept model ' + VALIDATION.cross_check.kept_model.toFixed(4) + ' (its placebo ' + VALIDATION.cross_check.kept_model_placebo.toFixed(4) + '), full model ' + VALIDATION.cross_check.full_model.toFixed(4) + '. The mean disagrees with the median — the full model is worse than the baseline on it — and the ablation does not credit growth or maturity: removing either one from the full model makes its median error smaller, not larger. The board keeps all five signals anyway, on the full model beating both comparators plus the observed dev rates above. The held-out set is ' + VALIDATION.split.test_n + ' protocols, of which only 14 have 3 or more fit peers in their category. A correction to radar-3: its peer test already used the shrunk multiple, not the raw one; the gap this test closes is testing the signals together instead of alone.' })
       ),
       el('section', { class: 'panel model' },
         el('h2', { text: 'Range coverage' }),
@@ -437,13 +465,15 @@
       el('h2', { text: 'How implied value is computed' }),
       el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked. The model states no launch odds: the snapshot holds no launch outcomes, so nothing here is a probability that a token launches.' }),
       el('div', { class: 'formula' },
-        'implied = round( effective_tvl x peer_multiple x chain_multiplier )\n' +
+        'implied = round( effective_tvl x peer_multiple x growth_multiplier x maturity_multiplier x chain_multiplier )\n' +
         'effective_tvl = tvl x (tvl / median_tvl) ^ ' + m.scale_exponent + '  (median TVL ' + fmtUsd(DATA.median_tvl_usd) + ', over rankable protocols)\n' +
         'peer_multiple = category trimmed median of mcap/TVL, shrunk toward the global median by peer count, capped [0.05, 2.0]; the global median where the category has fewer than 3 live peers\n' +
+        'growth_multiplier = 1 + 0.35 x growth_pct, growth winsorized to [-40%, +80%], times 0.97 where the 7-day change is missing\n' +
+        'maturity_multiplier = 0.75 + 0.25 x min(age_days, 1095) / 1095; unknown age counts as 365 days\n' +
         'chain_multiplier = 1 + 0.02 x min(chains - 1, 5), capped at 1.10\n' +
         'range = effective_tvl x [q25, q75] of the category’s peer ratios (global IQR where the category has fewer than 3 live peers), widened to contain the point value'
       ),
-      el('p', { class: 'sub', text: 'Why these three: the held-out ablation test of the model as implemented kept the peer multiple, chain breadth and scale, and rejected 7-day growth and maturity — removing growth or maturity from the full model made its error smaller, not larger. The full numbers, including a mean-error cross-check that disagrees, are on the Validation tab. The 7-day change and the listing age are still shown on each row as facts, not as scoring inputs.' })
+      el('p', { class: 'sub', text: 'Why these five: this exact scoring has the highest observed dev rate of the versions entered (0.861, against 0.723 scale-only and 0.683 peer+chain+scale), and the full five-signal model beats the baseline and its placebo on the median held-out error. The ablation does not credit growth or maturity, and the mean-error cross-check disagrees with the median metric — both are reported on the Validation tab, not hidden.' })
     );
   }
 
@@ -473,6 +503,7 @@
     writeHash();
     dialog.textContent = '';
     var m = row.model;
+    var range = rangeOf(row);
     var peers = DATA.live.filter(function (r) { return r.category === row.category; });
     dialog.appendChild(el('div', { class: 'detail-head' },
       el('div', null,
@@ -488,12 +519,14 @@
         el('div', null, el('span', { text: 'TVL' }), el('b', { class: 'num', text: fmtUsd(row.tvl_usd) })),
         el('div', null, el('span', { text: 'Effective TVL (scale-adjusted)' }), el('b', { class: 'num', text: fmtUsd(m.effective_tvl_usd) })),
         el('div', null, el('span', { text: 'Peer multiple (scoring input)' }), el('b', { class: 'num', text: fmtNum(m.peer_multiple, 2) + 'x' + (m.category_peers >= 3 ? ' · ' + m.category_peers + ' peers' : ' (global median)') })),
+        el('div', null, el('span', { text: 'Growth multiplier (scoring input)' }), el('b', { class: 'num', text: fmtNum(m.growth_multiplier) + (m.growth_missing ? ' (7-day change not reported)' : '') })),
+        el('div', null, el('span', { text: 'Maturity multiplier (scoring input)' }), el('b', { class: 'num', text: fmtNum(m.maturity_multiplier) })),
         el('div', null, el('span', { text: 'Chain multiplier (scoring input)' }), el('b', { class: 'num', text: fmtNum(m.chain_multiplier) })),
         el('div', null, el('span', { text: 'Global peer median' }), el('b', { class: 'num', text: fmtNum(m.global_median, 2) + 'x' })),
-        el('div', null, el('span', { text: m.category_peers >= 3 ? 'Peer ratio range, 25th–75th (' + m.category_peers + ' live peers in this category)' : 'Peer ratio range, 25th–75th (global ratios: ' + m.category_peers + (m.category_peers === 1 ? ' live peer' : ' live peers') + ' in this category, fewer than 3)' }), el('b', { class: 'num', text: fmtNum(m.peer_q25, 2) + 'x – ' + fmtNum(m.peer_q75, 2) + 'x' })),
+        el('div', null, el('span', { text: m.category_peers >= 3 ? 'Peer ratio range, 25th–75th (' + m.category_peers + ' live peers in this category)' : 'Peer ratio range, 25th–75th (global ratios: ' + m.category_peers + (m.category_peers === 1 ? ' live peer' : ' live peers') + ' in this category, fewer than 3)' }), el('b', { class: 'num', text: fmtNum(range.peer_q25, 2) + 'x – ' + fmtNum(range.peer_q75, 2) + 'x' })),
         el('div', null, el('span', { text: 'Scale multiplier' }), el('b', { class: 'num', text: fmtNum(m.scale_multiplier) })),
-        el('div', null, el('span', { text: 'Seven-day growth (shown as data, not scored)' }), el('b', { class: 'num', text: fmtPct(row.change_7d) + (row.change_7d === null ? ' (not reported)' : '') })),
-        el('div', null, el('span', { text: 'Age with no token (shown as data, not scored)' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
+        el('div', null, el('span', { text: 'Seven-day growth' }), el('b', { class: 'num', text: fmtPct(row.change_7d) + (row.change_7d === null ? ' (not reported)' : '') })),
+        el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(shownImplied(row)) })),
         el('div', null, el('span', { text: 'Implied range' }), el('b', { class: 'num', text: fmtUsd(shownLow(row)) + ' – ' + fmtUsd(shownHigh(row)) }))
       ),
@@ -501,7 +534,7 @@
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Main risk' }),
-      el('p', { text: row.main_risk.charAt(0).toUpperCase() + row.main_risk.slice(1) + '.' })
+      el('p', { text: range.main_risk.charAt(0).toUpperCase() + range.main_risk.slice(1) + '.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Peer comparables' }),

@@ -4,7 +4,7 @@
 // as a board.
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildBoard } from '../lib/model.ts';
+import { buildBoard, buildRadar } from '../lib/model.ts';
 import { buildLedger, ledgerIssue } from '../lib/ledger.ts';
 import { checkIntegrity } from '../lib/integrity.ts';
 import type { Snapshot, SnapshotProtocol } from '../lib/model.ts';
@@ -93,48 +93,55 @@ describe('buildLedger', () => {
 });
 
 describe('checkIntegrity', () => {
-  function valid(): { board: ReturnType<typeof buildBoard>; snap: Snapshot; ledger: ReturnType<typeof buildLedger> } {
+  function valid(): { board: ReturnType<typeof buildBoard>; ranges: ReturnType<typeof buildRadar>['radar']['ranges']; snap: Snapshot; ledger: ReturnType<typeof buildLedger> } {
     const snap = snapshot();
-    const board = buildBoard(snap);
+    const { board, radar } = buildRadar(snap);
     const ledger = buildLedger(snap, new Set(board.map((r) => r.slug)));
-    return { board, snap, ledger };
+    return { board, ranges: radar.ranges, snap, ledger };
   }
 
   test('a valid build has no integrity problems', () => {
-    const { board, snap, ledger } = valid();
+    const { board, ranges, snap, ledger } = valid();
     const total = board.reduce((n, r) => n + r.implied_value_usd, 0);
-    assert.deepEqual(checkIntegrity({ board, snapshot: snap, ledger, totalImpliedUsd: total }), []);
+    assert.deepEqual(checkIntegrity({ board, ranges, snapshot: snap, ledger, totalImpliedUsd: total }), []);
   });
 
   test('a wrong total is named', () => {
-    const { board, snap, ledger } = valid();
+    const { board, ranges, snap, ledger } = valid();
     const total = board.reduce((n, r) => n + r.implied_value_usd, 0);
-    const problems = checkIntegrity({ board, snapshot: snap, ledger, totalImpliedUsd: total + 1 });
+    const problems = checkIntegrity({ board, ranges, snapshot: snap, ledger, totalImpliedUsd: total + 1 });
     assert.ok(problems.some((p) => p.includes('board total')));
   });
 
   test('a duplicate slug is named', () => {
-    const { board, snap, ledger } = valid();
+    const { board, ranges, snap, ledger } = valid();
     const dup = [...board, { ...board[0]! }];
     const total = dup.reduce((n, r) => n + r.implied_value_usd, 0);
-    const problems = checkIntegrity({ board: dup, snapshot: snap, ledger, totalImpliedUsd: total });
+    const problems = checkIntegrity({ board: dup, ranges, snapshot: snap, ledger, totalImpliedUsd: total });
     assert.ok(problems.some((p) => p.includes('twice')));
   });
 
   test('a placeholder farm step is named', () => {
-    const { board, snap, ledger } = valid();
+    const { board, ranges, snap, ledger } = valid();
     const bad = board.map((r) => ({ ...r }));
     bad[0] = { ...bad[0]!, farm_steps: ['TODO: write the farm steps for this protocol, which is long enough to pass the gate'] };
     const total = bad.reduce((n, r) => n + r.implied_value_usd, 0);
-    const problems = checkIntegrity({ board: bad, snapshot: snap, ledger, totalImpliedUsd: total });
+    const problems = checkIntegrity({ board: bad, ranges, snapshot: snap, ledger, totalImpliedUsd: total });
     assert.ok(problems.some((p) => p.includes('placeholder farm step')));
   });
 
   test('a missing watchlist slug is named', () => {
-    const { board, snap, ledger } = valid();
+    const { board, ranges, snap, ledger } = valid();
     const short = board.filter((r) => r.slug !== 'watch-one');
     const total = short.reduce((n, r) => n + r.implied_value_usd, 0);
-    const problems = checkIntegrity({ board: short, snapshot: snap, ledger, totalImpliedUsd: total });
+    const problems = checkIntegrity({ board: short, ranges, snapshot: snap, ledger, totalImpliedUsd: total });
     assert.ok(problems.some((p) => p.includes('watch-one')));
+  });
+
+  test('a board row with no implied range is named', () => {
+    const { board, snap, ledger } = valid();
+    const total = board.reduce((n, r) => n + r.implied_value_usd, 0);
+    const problems = checkIntegrity({ board, ranges: {}, snapshot: snap, ledger, totalImpliedUsd: total });
+    assert.ok(problems.some((p) => p.includes('has no implied range')));
   });
 });
