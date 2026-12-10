@@ -69,3 +69,22 @@ per protocol (`#detail=<slug>`), a preset filtered view
 (`#filter=category:<name>`), a model sandbox that recomputes implied
 values from each row's stored components, and a live-token view with
 category peer multiples.
+
+## Tests
+
+```sh
+node --test tests/model.test.ts
+```
+
+The tests use synthetic fixtures only, to check the scoring rules
+(trimmed median, peer shrinkage, growth winsorization, confidence,
+board order and farm steps). They do not use live data and their values
+are never shown as a board.
+
+## Limits
+
+The snapshot is sealed as of 2026-11-14, so the board is a read of that
+date, not live prices. A protocol that launched a token after that date
+still appears pre-token here. Implied value is a valuation multiple,
+not a forecast, and the farm steps are generic per category, not
+checked against each protocol's current contracts.
