@@ -1,11 +1,11 @@
-// Tests for lib/model.ts. Run: node --test tests/model.test.ts
+// Tests for lib/model.ts (radar-3). Run: node --test tests/model.test.ts
 // All fixtures below are synthetic test data, written only to check the
 // scoring rules. They are not live values and are never shown as a board.
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  boardIssue, buildBoard, confidenceFor, impliedValue, parseSnapshot,
-  peerMultiple, peerStats, trimmedMedian,
+  boardIssue, buildBoard, impliedValue, parseSnapshot, peerMultiple,
+  peerStats, peerQuartiles, quantileSorted, trimmedMedian,
 } from '../lib/model.ts';
 import type { Snapshot, SnapshotProtocol } from '../lib/model.ts';
 
@@ -36,7 +36,7 @@ function snapshot(): Snapshot {
   return { as_of: '2026-11-14', source: 'test', floor_usd: 50_000_000, protocols, watchlist: ['early-a', 'early-b', 'early-c'] };
 }
 
-describe('trimmedMedian', () => {
+describe('trimmedMedian and quantileSorted', () => {
   test('median of a short list', () => {
     assert.equal(trimmedMedian([1, 2, 3, 4, 5]), 3);
     assert.equal(trimmedMedian([1, 2, 3, 4]), 2.5);
@@ -44,12 +44,17 @@ describe('trimmedMedian', () => {
   });
 
   test('trims the top and bottom 10% once n reaches 10', () => {
-    const values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 100];
-    assert.equal(trimmedMedian(values), 5.5);
+    assert.equal(trimmedMedian([1, 2, 3, 4, 5, 6, 7, 8, 9, 100]), 5.5);
+  });
+
+  test('quartiles interpolate', () => {
+    assert.equal(quantileSorted([0, 10, 20, 30], 0.25), 7.5);
+    assert.equal(quantileSorted([0, 10, 20, 30], 0.75), 22.5);
+    assert.equal(quantileSorted([], 0.5), 0);
   });
 });
 
-describe('peerMultiple', () => {
+describe('peerMultiple (descriptive comparables only)', () => {
   test('shrinks the category median toward the global median', () => {
     const stats = peerStats(snapshot());
     const { multiple, peers } = peerMultiple('Lending', stats);
@@ -62,37 +67,57 @@ describe('peerMultiple', () => {
     const stats = peerStats(snapshot());
     assert.equal(peerMultiple('Yield', stats).multiple, stats.globalMedian);
   });
-});
 
-describe('confidenceFor', () => {
-  test('full evidence scores 90, thin evidence scores 30', () => {
-    assert.equal(confidenceFor(12, 400, true), 90);
-    assert.equal(confidenceFor(1, null, false), 30);
+  test('quartiles fall back to the global ratios with fewer than 3 peers', () => {
+    const stats = peerStats(snapshot());
+    const q = peerQuartiles('Yield', stats);
+    assert.equal(q.peers, 0);
+    assert.ok(q.q25 <= stats.globalMedian && stats.globalMedian <= q.q75);
   });
 });
 
-describe('impliedValue', () => {
-  test('growth is winsorized to +80%', () => {
-    const { breakdown } = impliedValue(protocol({ slug: 'x', change_7d: 200 }), '2026-11-14', peerStats(snapshot()));
-    assert.equal(breakdown.growth_pct, 80);
-    assert.equal(breakdown.growth_multiplier, 1.28);
+describe('impliedValue (radar-3)', () => {
+  test('implied value is effective TVL times the global median', () => {
+    const stats = peerStats(snapshot());
+    const p = protocol({ slug: 'x', tvl_usd: 100_000_000 });
+    const { implied, breakdown } = impliedValue(p, '2026-11-14', stats);
+    // Global median of the live ratios 0.2, 0.3, 0.4 is 0.3.
+    assert.equal(breakdown.global_median, 0.3);
+    assert.equal(implied, Math.round(breakdown.effective_tvl_usd * breakdown.global_median));
+    // The fixture's median rankable TVL is below 100M, so this protocol's
+    // scale multiplier is below 1 and its implied value below 30M.
+    assert.ok(breakdown.scale_multiplier < 1);
+    assert.ok(implied < 30_000_000);
   });
 
-  test('missing growth is treated as 0 and penalised by 0.97', () => {
-    const { breakdown } = impliedValue(protocol({ slug: 'x', change_7d: null }), '2026-11-14', peerStats(snapshot()));
-    assert.equal(breakdown.growth_missing, true);
-    assert.equal(breakdown.growth_multiplier, 0.97);
+  test('scale diminishes a TVL above the median', () => {
+    const stats = peerStats(snapshot());
+    const p = protocol({ slug: 'x', tvl_usd: 200_000_000 });
+    const { implied, breakdown } = impliedValue(p, '2026-11-14', stats);
+    assert.ok(breakdown.scale_multiplier < 1);
+    assert.ok(implied < 60_000_000);
+    assert.ok(implied > 30_000_000);
   });
 
-  test('unknown age counts as 365 days', () => {
-    const { breakdown } = impliedValue(protocol({ slug: 'x', listed_at: null }), '2026-11-14', peerStats(snapshot()));
-    assert.equal(breakdown.age_days, null);
-    assert.equal(breakdown.maturity_multiplier, 0.8333);
+  test('the range contains the point value and comes from the peer quartiles', () => {
+    const stats = peerStats(snapshot());
+    const p = protocol({ slug: 'x', tvl_usd: 100_000_000 });
+    const { implied, low, high, breakdown } = impliedValue(p, '2026-11-14', stats);
+    assert.ok(low <= implied && implied <= high);
+    assert.equal(low, Math.round(breakdown.effective_tvl_usd * Math.min(breakdown.peer_q25, breakdown.global_median)));
+    assert.equal(high, Math.round(breakdown.effective_tvl_usd * Math.max(breakdown.peer_q75, breakdown.global_median)));
+  });
+
+  test('growth, maturity and chain breadth do not move the value', () => {
+    const stats = peerStats(snapshot());
+    const base = impliedValue(protocol({ slug: 'x', change_7d: 0, listed_at: '2026-01-01', chains: ['Ethereum'] }), '2026-11-14', stats);
+    const varied = impliedValue(protocol({ slug: 'x', change_7d: 80, listed_at: '2020-01-01', chains: ['Ethereum', 'Solana', 'Base', 'Arbitrum', 'Optimism', 'Polygon'] }), '2026-11-14', stats);
+    assert.equal(varied.implied, base.implied);
   });
 });
 
 describe('buildBoard', () => {
-  test('ranks by implied value, covers the watchlist, and gives 6 farm steps', () => {
+  test('ranks by implied value, covers the watchlist, and gives 6 farm steps and a risk flag', () => {
     const board = buildBoard(snapshot());
     assert.ok(board.length >= 100);
     assert.deepEqual(board.map((r) => r.rank), board.map((_, i) => i + 1));
@@ -103,6 +128,8 @@ describe('buildBoard', () => {
     for (const row of board) {
       assert.equal(row.farm_steps.length, 6);
       for (const step of row.farm_steps) assert.ok(step.length >= 20 && step.length <= 600);
+      assert.ok(row.main_risk.length > 0);
+      assert.ok(row.implied_low_usd <= row.implied_value_usd && row.implied_value_usd <= row.implied_high_usd);
     }
     assert.equal(boardIssue(board, snapshot()), null);
   });
@@ -111,6 +138,14 @@ describe('buildBoard', () => {
     const board = buildBoard(snapshot());
     const issue = boardIssue(board.filter((r) => r.slug !== 'early-a'), snapshot());
     assert.ok(issue !== null && issue.includes('early-a'));
+  });
+
+  test('boardIssue refuses a range low above the implied value', () => {
+    const board = buildBoard(snapshot());
+    const bad = board.map((r) => ({ ...r }));
+    bad[0] = { ...bad[0]!, implied_low_usd: bad[0]!.implied_value_usd + 1 };
+    const issue = boardIssue(bad, snapshot());
+    assert.ok(issue !== null && issue.includes('range low'));
   });
 });
 

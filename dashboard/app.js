@@ -1,8 +1,9 @@
-// Token Radar dashboard (radar-2). Reads window.RADAR (written beside
+// Token Radar dashboard (radar-3). Reads window.RADAR (written beside
 // dashboard/ by main.ts) and renders the ranked board, filters, a per-protocol
 // detail view with the model's own inputs and farm plan, a model sandbox that
-// recomputes implied values from the stored components, and the live-token
-// comparables. No network: every byte it shows is in data.js.
+// recomputes implied values from the stored components, the live-token
+// comparables, the held-out validation, and the exclusion ledger.
+// No network: every byte it shows is in data.js.
 (function () {
   'use strict';
 
@@ -12,9 +13,10 @@
   var state = {
     q: '', category: 'all', chain: 'all', tab: 'pre-token',
     sort: 'rank', dir: 1, selected: null,
-    shrink: DATA.model.peer_shrinkage, growthW: DATA.model.growth_weight,
-    sandboxOn: false
+    scaleExp: DATA.model.scale_exponent, sandboxOn: false
   };
+  var VALIDATION = DATA.validation || null;
+  var LEDGER = DATA.ledger || null;
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -34,21 +36,40 @@
     return Math.max(0, Math.round(days)) + 'd';
   }
   function fmtNum(n, d) { return (n === null || n === undefined || !isFinite(n)) ? 'n/a' : n.toFixed(d === undefined ? 4 : d); }
+  function escCsv(v) {
+    if (v === null || v === undefined) return '';
+    var s = String(v);
+    return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+  function download(filename, text, type) {
+    var blob = new Blob([text], { type: type });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  }
 
   // Sandbox recompute: the same arithmetic as lib/model.ts, from the row's
-  // stored components, with the sandbox's shrinkage and growth weight.
+  // stored components, with the sandbox's scale exponent.
   function sandboxImplied(row) {
-    var m = row.model;
-    var k = state.shrink;
-    var peer = m.category_peers < 3
-      ? m.global_median
-      : (m.category_peers * m.category_median + k * m.global_median) / (m.category_peers + k);
-    peer = Math.min(DATA.model.peer_cap_high, Math.max(DATA.model.peer_cap_low, peer));
-    var growth = 1 + (m.growth_pct / 100) * state.growthW;
-    if (m.growth_missing) growth *= DATA.model.missing_growth_penalty;
-    return Math.max(1, Math.round(m.effective_tvl_usd * peer * growth * m.maturity_multiplier * m.chain_multiplier));
+    var eff = row.tvl_usd * Math.pow(row.tvl_usd / DATA.median_tvl_usd, state.scaleExp);
+    return Math.max(1, Math.round(eff * row.model.global_median));
+  }
+  function sandboxLow(row) {
+    var eff = row.tvl_usd * Math.pow(row.tvl_usd / DATA.median_tvl_usd, state.scaleExp);
+    return Math.min(sandboxImplied(row), Math.max(1, Math.round(eff * Math.min(row.model.peer_q25, row.model.global_median))));
+  }
+  function sandboxHigh(row) {
+    var eff = row.tvl_usd * Math.pow(row.tvl_usd / DATA.median_tvl_usd, state.scaleExp);
+    return Math.max(sandboxImplied(row), Math.round(eff * Math.max(row.model.peer_q75, row.model.global_median)));
   }
   function shownImplied(row) { return state.sandboxOn ? sandboxImplied(row) : row.implied_value_usd; }
+  function shownLow(row) { return state.sandboxOn ? sandboxLow(row) : row.implied_low_usd; }
+  function shownHigh(row) { return state.sandboxOn ? sandboxHigh(row) : row.implied_high_usd; }
 
   function el(tag, attrs) {
     var node = document.createElement(tag);
@@ -86,13 +107,15 @@
     if (params.get('category')) state.category = params.get('category');
     if (params.get('chain')) state.chain = params.get('chain');
     if (params.get('tab') === 'live') state.tab = 'live';
+    if (params.get('tab') === 'validation') state.tab = 'validation';
+    if (params.get('tab') === 'ledger') state.tab = 'ledger';
   }
   function writeHash() {
     var params = new URLSearchParams();
     if (state.q) params.set('q', state.q);
     if (state.category !== 'all') params.set('category', state.category);
     if (state.chain !== 'all') params.set('chain', state.chain);
-    if (state.tab === 'live') params.set('tab', 'live');
+    if (state.tab !== 'pre-token') params.set('tab', state.tab);
     if (state.selected) params.set('detail', state.selected);
     var next = params.toString();
     if (next) window.history.replaceState(null, '', '#' + next);
@@ -116,13 +139,26 @@
       if (key === 'name') { av = a.name.toLowerCase(); bv = b.name.toLowerCase(); }
       else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
-      else if (key === 'confidence') { av = a.model.confidence; bv = b.model.confidence; }
       else if (key === 'implied') { av = shownImplied(a); bv = shownImplied(b); }
       else { av = a.rank; bv = b.rank; }
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
       return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
     });
+  }
+
+  function exportCsv() {
+    var rows = sortedRows(filteredRows());
+    var header = ['rank', 'slug', 'name', 'category', 'chains', 'tvl_usd', 'change_7d', 'age_days', 'implied_value_usd', 'implied_low_usd', 'implied_high_usd', 'main_risk'];
+    var lines = [header.join(',')];
+    rows.forEach(function (r) {
+      lines.push([r.rank, r.slug, r.name, r.category || '', (r.chains || []).join(';'), r.tvl_usd, r.change_7d, r.age_days, shownImplied(r), shownLow(r), shownHigh(r), r.main_risk].map(escCsv).join(','));
+    });
+    download('token-radar-board.csv', lines.join('\n') + '\n', 'text/csv');
+  }
+  function exportJson() {
+    var rows = sortedRows(filteredRows());
+    download('token-radar-board.json', JSON.stringify({ rows: rows }, null, 2) + '\n', 'application/json');
   }
 
   function header() {
@@ -137,10 +173,14 @@
   }
 
   function lede() {
+    var kept = VALIDATION ? VALIDATION.kept_signals.join(', ') : 'scale';
+    var coverage = VALIDATION
+      ? Math.round(VALIDATION.coverage.observed * 100) + '% of ' + VALIDATION.coverage.test_n + ' held-out market caps fell inside their range (50% stated)'
+      : '';
     return el('section', { class: 'lede' },
       el('div', null,
         el('h1', { text: DATA.watchlist_size + ' watchlist protocols, ranked by implied value' }),
-        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor, by TVL. Implied value is a model built from live-token peer multiples — not a promise that a token launches, or what it would be worth if it did.' }),
+        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor, by TVL. Implied value is scale-adjusted TVL at the global peer multiple — the one signal that survived a held-out test. This radar states no launch odds: a single snapshot holds no launch outcomes, so no launch probability can be measured from it.' }),
         el('div', { class: 'note' }, el('b', { text: 'Read this first. ' }), document.createTextNode('“Records no token” is not “has no token”: a protocol may have a token its DefiLlama record does not carry. Implied value is this entry’s own claim about what a launch would be worth at peer valuations, not a prediction of whether or when a token launches. Nothing here is investment advice.'))
       ),
       el('div', { class: 'facts' },
@@ -148,7 +188,23 @@
         el('div', { class: 'fact' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) })),
         el('div', { class: 'fact' }, el('span', { text: 'Early rows below the floor' }), el('b', { text: String(DATA.early_size) })),
         el('div', { class: 'fact' }, el('span', { text: 'Live-token protocols set aside' }), el('b', { text: String(DATA.live_size) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Signals kept after validation' }), el('b', { text: kept })),
+        el('div', { class: 'fact' }, el('span', { text: 'Held-out coverage' }), el('b', { text: coverage })),
         el('div', { class: 'fact' }, el('span', { text: 'Total implied value' }), el('b', { text: fmtUsd(DATA.total_implied_usd) }))
+      )
+    );
+  }
+
+  function tabBar() {
+    function tab(name, label) {
+      return el('button', { type: 'button', 'aria-pressed': state.tab === name ? 'true' : 'false', text: label, onclick: function () { state.tab = name; state.selected = null; writeHash(); render(); } });
+    }
+    return el('div', { class: 'tabs-row' },
+      el('div', { class: 'tabs' },
+        tab('pre-token', 'Pre-token'),
+        tab('live', 'Live token'),
+        tab('validation', 'Validation'),
+        tab('ledger', 'Ledger')
       )
     );
   }
@@ -168,19 +224,22 @@
       chains.map(function (c) { return el('option', { value: c, text: c, selected: c === state.chain ? 'selected' : null }); })
     );
     chain.addEventListener('change', function () { state.chain = chain.value; writeHash(); render(); });
-    var pre = el('button', { type: 'button', 'aria-pressed': state.tab === 'pre-token' ? 'true' : 'false', text: 'Pre-token', onclick: function () { state.tab = 'pre-token'; render(); } });
-    var live = el('button', { type: 'button', 'aria-pressed': state.tab === 'live' ? 'true' : 'false', text: 'Live token', onclick: function () { state.tab = 'live'; render(); } });
     return el('div', { class: 'controls' },
       el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }), search),
       el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), cat),
       el('div', { class: 'field' }, el('label', { for: 'chain', text: 'Chain' }), chain),
-      el('div', { class: 'field' }, el('span', { class: 'lab', text: 'Token status' }), el('div', { class: 'tabs' }, pre, live)),
+      el('div', { class: 'field' }, el('span', { class: 'lab', text: 'Export the filtered board' }),
+        el('div', { class: 'exports' },
+          el('button', { class: 'button', type: 'button', text: 'Download CSV', onclick: exportCsv }),
+          el('button', { class: 'button', type: 'button', text: 'Download JSON', onclick: exportJson })
+        )
+      ),
       el('span', { class: 'count', text: state.tab === 'pre-token' ? filteredRows().length + ' rows shown' : DATA.live.length + ' live-token protocols' })
     );
   }
 
-  function sortHeader(key, label) {
-    return el('th', { scope: 'col' },
+  function sortHeader(key, label, cls) {
+    return el('th', { scope: 'col', class: cls || null },
       el('button', { type: 'button', onclick: function () { if (state.sort === key) state.dir = -state.dir; else { state.sort = key; state.dir = key === 'name' ? 1 : -1; } render(); } },
         label,
         state.sort === key ? el('span', { 'aria-hidden': 'true', text: state.dir < 0 ? ' v' : ' ^' }) : null
@@ -213,16 +272,13 @@
           el('b', { text: r.name }),
           el('span', { class: 'sub', text: (r.category || 'Other') + ' · ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
         )),
-        el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
-        el('td', { class: 'num ' + growthClass, text: growth }),
+        el('td', { class: 'num col-tvl', text: fmtUsd(r.tvl_usd) }),
+        el('td', { class: 'num col-growth ' + growthClass, text: growth }),
         el('td', null, el('div', { class: 'implied' },
           el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((shownImplied(r) / max) * 100)) + '%' })),
           el('span', { class: 'num', text: fmtUsd(shownImplied(r)) })
         )),
-        el('td', null, el('div', { class: 'conf' },
-          el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + r.model.confidence + '%' })),
-          el('span', { class: 'num', text: String(r.model.confidence) })
-        )),
+        el('td', { class: 'num', text: fmtUsd(shownLow(r)) + ' – ' + fmtUsd(shownHigh(r)) }),
         el('td', null, el('span', { class: 'status', text: 'no token' }))
       );
       tbody.appendChild(tr);
@@ -230,14 +286,14 @@
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Select a row for its model and farm plan.' }),
+          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Select a row for its model and farm plan. The range is the spread of peer valuations, not a promise.' }),
           el('thead', null, el('tr', null,
             sortHeader('rank', 'Rank'),
             sortHeader('name', 'Protocol'),
-            sortHeader('tvl', 'TVL'),
-            sortHeader('growth', '7d'),
+            sortHeader('tvl', 'TVL', 'col-tvl'),
+            sortHeader('growth', '7d', 'col-growth'),
             sortHeader('implied', 'Implied value'),
-            sortHeader('confidence', 'Confidence'),
+            el('th', { scope: 'col', text: 'Implied range' }),
             el('th', { scope: 'col', text: 'Token' })
           )),
           tbody
@@ -252,8 +308,8 @@
       tbody.appendChild(el('tr', null,
         el('td', { class: 'num', text: 'live' }),
         el('td', null, el('div', { class: 'name' }, el('b', { text: r.name }), el('span', { class: 'sub', text: (r.category || 'Other') + ' · ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') }))),
-        el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
-        el('td', { class: 'num ' + (r.change_7d !== null && r.change_7d >= 0 ? 'pos' : 'neg'), text: fmtPct(r.change_7d) }),
+        el('td', { class: 'num col-tvl', text: fmtUsd(r.tvl_usd) }),
+        el('td', { class: 'num col-growth ' + (r.change_7d !== null && r.change_7d >= 0 ? 'pos' : 'neg'), text: fmtPct(r.change_7d) }),
         el('td', { class: 'num', text: fmtUsd(r.mcap_usd) }),
         el('td', { class: 'num', text: r.mcap_tvl_ratio === null ? 'n/a' : r.mcap_tvl_ratio.toFixed(2) + 'x' }),
         el('td', null, el('span', { class: 'status', text: 'already trades' }))
@@ -273,14 +329,14 @@
         el('div', { class: 'table-wrap' },
           el('table', null,
             el('caption', { class: 'sub', text: 'Live tokens: these protocols already trade, so their market cap is a fact, not a model. Their mcap/TVL ratios are the peer multiples the board is valued from.' }),
-            el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Status' }), el('th', { scope: 'col', text: 'Protocol' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: '7d' }), el('th', { scope: 'col', text: 'Market cap' }), el('th', { scope: 'col', text: 'Mcap / TVL' }), el('th', { scope: 'col', text: 'Token' }))),
+            el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Status' }), el('th', { scope: 'col', text: 'Protocol' }), el('th', { scope: 'col', text: 'TVL', class: 'col-tvl' }), el('th', { scope: 'col', text: '7d', class: 'col-growth' }), el('th', { scope: 'col', text: 'Market cap' }), el('th', { scope: 'col', text: 'Mcap / TVL' }), el('th', { scope: 'col', text: 'Token' }))),
             tbody
           )
         )
       ),
       el('section', { class: 'panel model' },
         el('h2', { text: 'Category peer multiples' }),
-        el('p', { class: 'sub', text: 'Each category’s multiple is its live-token mcap/TVL trimmed median, shrunk toward the global median by peer count. Categories with fewer than three peers use the global median.' }),
+        el('p', { class: 'sub', text: 'Each category’s multiple is its live-token mcap/TVL trimmed median, shrunk toward the global median by peer count. Shown for comparison only: the held-out test did not support using a category’s multiple to value its protocols, so the board values every row at the global median.' }),
         el('div', { class: 'table-wrap' },
           el('table', null,
             el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Category' }), el('th', { scope: 'col', text: 'Live peers' }), el('th', { scope: 'col', text: 'Peer multiple' }), el('th', { scope: 'col', text: 'Median TVL' }))),
@@ -291,40 +347,93 @@
     );
   }
 
+  function validationPanel() {
+    if (!VALIDATION) return el('div', { class: 'panel model' }, el('p', { text: 'No validation report is in this build.' }));
+    var body = el('tbody');
+    VALIDATION.signals.forEach(function (s) {
+      body.appendChild(el('tr', null,
+        el('td', null, el('b', { text: s.name }), el('div', { class: 'sub', text: s.description })),
+        el('td', { class: 'num', text: s.median_abs_log_error.toFixed(4) }),
+        el('td', null, el('span', { text: s.beats_baseline ? 'yes' : 'no' })),
+        el('td', null, el('span', { text: s.beats_placebo ? 'yes' : 'no' })),
+        el('td', null, el('span', { class: s.kept ? 'kept' : 'rejected', text: s.kept ? 'kept' : 'rejected' }))
+      ));
+    });
+    var cov = VALIDATION.coverage;
+    return el('div', null,
+      el('section', { class: 'panel model' },
+        el('h2', { text: 'Held-out validation' }),
+        el('p', { class: 'sub', text: 'Live-token protocols ordered by listing date: the earlier ' + VALIDATION.split.fit_n + ' fit the multiples (listed up to ' + VALIDATION.split.cutoff_listed_at + '), the later ' + VALIDATION.split.test_n + ' were held out. ' + VALIDATION.split.excluded_no_listed_at_n + ' live-token protocols have no listing date and were left out of the split. Each signal predicted each held-out market cap as TVL x its multiple; the score is the median absolute log error, lower is better.' }),
+        el('div', { class: 'table-wrap' },
+          el('table', null,
+            el('thead', null, el('tr', null,
+              el('th', { scope: 'col', text: 'Signal' }),
+              el('th', { scope: 'col', text: 'Median |log error|' }),
+              el('th', { scope: 'col', text: 'Beats baseline' }),
+              el('th', { scope: 'col', text: 'Beats placebo' }),
+              el('th', { scope: 'col', text: 'Kept' })
+            )),
+            body
+          )
+        ),
+        el('p', { class: 'sub', text: 'Baseline (global median for every protocol): ' + VALIDATION.baseline_error.toFixed(4) + '. Placebo (peer multiples shuffled across categories, seed 20261210): ' + VALIDATION.placebo_error.toFixed(4) + '. A signal is kept only if it beats both. Kept: ' + (VALIDATION.kept_signals.join(', ') || 'none') + '. Rejected: ' + VALIDATION.rejected_signals.join(', ') + '.' })
+      ),
+      el('section', { class: 'panel model' },
+        el('h2', { text: 'Range coverage' }),
+        el('p', { class: 'sub', text: 'Each held-out market cap was checked against its own implied range (effective TVL x the 25th–75th percentile of its category’s peer ratios). ' + cov.in_range + ' of ' + cov.test_n + ' fell inside (' + Math.round(cov.observed * 100) + '%), against the 50% an interquartile range implies. The range is shown as a spread of peer valuations, not as a calibrated interval: ' + cov.test_n + ' held-out protocols cannot establish calibration.' })
+      )
+    );
+  }
+
+  function ledgerPanel() {
+    if (!LEDGER) return el('div', { class: 'panel model' }, el('p', { text: 'No ledger is in this build.' }));
+    var body = el('tbody');
+    LEDGER.groups.forEach(function (g) {
+      body.appendChild(el('tr', null,
+        el('td', null, el('b', { text: g.reason }), g.examples.length ? el('div', { class: 'sub', text: 'e.g. ' + g.examples.join(', ') }) : null),
+        el('td', { class: 'num', text: String(g.count) })
+      ));
+    });
+    return el('section', { class: 'panel model' },
+      el('h2', { text: 'Exclusion ledger' }),
+      el('p', { class: 'sub', text: 'Every protocol in the snapshot, accounted for once. The groups sum to ' + LEDGER.total + ' protocols. The full list of slugs per group is in ledger.json.' }),
+      el('div', { class: 'table-wrap' },
+        el('table', null,
+          el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Group' }), el('th', { scope: 'col', text: 'Protocols' }))),
+          body
+        )
+      )
+    );
+  }
+
   function modelPanel() {
     var m = DATA.model;
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How implied value is computed' }),
-      el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked.' }),
+      el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked. The model states no launch odds: the snapshot holds no launch outcomes, so nothing here is a probability that a token launches.' }),
       el('div', { class: 'formula' },
-        'implied = round( effective_tvl x peer_multiple x growth_mult x maturity x chain_mult )\n' +
-        'effective_tvl = tvl x (tvl / median_tvl) ^ ' + m.scale_exponent + '  (median TVL is over rankable protocols)\n' +
-        'peer_multiple = (n x category median + ' + m.peer_shrinkage + ' x global median) / (n + ' + m.peer_shrinkage + '), capped [' + m.peer_cap_low + ', ' + m.peer_cap_high + ']; under 3 peers, the global median\n' +
-        'growth_mult = 1 + ' + m.growth_weight + ' x clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100' + '  (missing growth counts as 0, x ' + m.missing_growth_penalty + ')\n' +
-        'maturity = ' + m.maturity_floor + ' + ' + m.maturity_range + ' x min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + '  (unknown age = ' + m.unknown_age_days + ' days)\n' +
-        'chain_mult = 1 + ' + m.chain_step + ' x min(chains - 1, 5), capped at ' + m.chain_cap
+        'implied = round( effective_tvl x global_median )\n' +
+        'effective_tvl = tvl x (tvl / median_tvl) ^ ' + m.scale_exponent + '  (median TVL ' + fmtUsd(DATA.median_tvl_usd) + ', over rankable protocols)\n' +
+        'global_median = trimmed median of mcap/TVL over live-token protocols\n' +
+        'range = effective_tvl x [q25, q75] of the category’s peer ratios (global IQR where the category has fewer than 3 live peers), widened to contain the point value'
       ),
-      el('p', { class: 'sub', text: 'Confidence starts at 55: +15 with ten or more live peers, +10 with a year or more of history, +10 with a reported 7-day change, −15 with fewer than three peers, −10 with an unknown age; clamped to 10–95. The early radar is every pre-token protocol below the watchlist floor, by TVL, and the live-token protocols are set aside with their market caps shown.' })
+      el('p', { class: 'sub', text: 'Why only this: on held-out live-token protocols, the category peer multiple, 7-day growth, maturity and chain breadth did not beat both the global-median baseline and a shuffled placebo, so they do not move any row’s value. Only the scale adjustment did. The full numbers are on the Validation tab. The 7-day change and the listing age are still shown on each row as facts, not as scoring inputs.' })
     );
   }
 
   function sandboxPanel() {
-    var shrink = el('input', { type: 'range', id: 'shrink', min: '0', max: '20', step: '1', value: String(state.shrink), 'aria-label': 'Peer shrinkage' });
-    var shrinkOut = el('output', { for: 'shrink', text: String(state.shrink) });
-    shrink.addEventListener('input', function () { state.shrink = Number(shrink.value); state.sandboxOn = true; shrinkOut.textContent = shrink.value; render(); });
-    var growth = el('input', { type: 'range', id: 'growthw', min: '0', max: '0.7', step: '0.05', value: String(state.growthW), 'aria-label': 'Growth weight' });
-    var growthOut = el('output', { for: 'growthw', text: state.growthW.toFixed(2) });
-    growth.addEventListener('input', function () { state.growthW = Number(growth.value); state.sandboxOn = true; growthOut.textContent = state.growthW.toFixed(2); render(); });
-    var reset = el('button', { class: 'button', type: 'button', text: 'Reset to the published model', onclick: function () { state.shrink = DATA.model.peer_shrinkage; state.growthW = DATA.model.growth_weight; state.sandboxOn = false; render(); } });
+    var exp = el('input', { type: 'range', id: 'scaleexp', min: '-0.2', max: '0', step: '0.01', value: String(state.scaleExp), 'aria-label': 'Scale exponent' });
+    var expOut = el('output', { for: 'scaleexp', text: state.scaleExp.toFixed(2) });
+    exp.addEventListener('input', function () { state.scaleExp = Number(exp.value); state.sandboxOn = true; expOut.textContent = state.scaleExp.toFixed(2); render(); });
+    var reset = el('button', { class: 'button', type: 'button', text: 'Reset to the published model', onclick: function () { state.scaleExp = DATA.model.scale_exponent; state.sandboxOn = false; render(); } });
     return el('section', { class: 'panel sandbox' },
       el('h2', { text: 'Model sandbox' }),
-      el('p', { class: 'sub', text: 'Move a slider and the board recomputes from each row’s stored components. Nothing here changes board.json: the published ranking uses shrinkage ' + DATA.model.peer_shrinkage + ' and growth weight ' + DATA.model.growth_weight + '.' }),
+      el('p', { class: 'sub', text: 'Move the slider and the board recomputes from each row’s stored components. Nothing here changes board.json: the published ranking uses scale exponent ' + DATA.model.scale_exponent + '.' }),
       el('div', { class: 'row' },
-        el('div', { class: 'field' }, el('label', { for: 'shrink', text: 'Peer shrinkage (how hard small categories pull to the global median)' }), shrink, shrinkOut),
-        el('div', { class: 'field' }, el('label', { for: 'growthw', text: 'Growth weight' }), growth, growthOut),
+        el('div', { class: 'field' }, el('label', { for: 'scaleexp', text: 'Scale exponent (how hard sheer TVL is discounted)' }), exp, expOut),
         reset
       ),
-      state.sandboxOn ? el('p', { class: 'sub', text: 'Sandbox active: shrinkage ' + state.shrink + ', growth weight ' + state.growthW.toFixed(2) + '.' }) : null
+      state.sandboxOn ? el('p', { class: 'sub', text: 'Sandbox active: scale exponent ' + state.scaleExp.toFixed(2) + '.' }) : null
     );
   }
 
@@ -352,18 +461,19 @@
       el('div', { class: 'equation' },
         el('div', null, el('span', { text: 'TVL' }), el('b', { class: 'num', text: fmtUsd(row.tvl_usd) })),
         el('div', null, el('span', { text: 'Effective TVL (scale-adjusted)' }), el('b', { class: 'num', text: fmtUsd(m.effective_tvl_usd) })),
-        el('div', null, el('span', { text: 'Seven-day growth' }), el('b', { class: 'num', text: fmtPct(row.change_7d) + (m.growth_missing ? ' (not reported)' : '') })),
-        el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
-        el('div', null, el('span', { text: 'Peer multiple (' + m.category_peers + ' live peers)' }), el('b', { class: 'num', text: fmtNum(m.peer_multiple, 2) + 'x' })),
-        el('div', null, el('span', { text: 'Category median / global median' }), el('b', { class: 'num', text: fmtNum(m.category_median, 2) + 'x / ' + fmtNum(m.global_median, 2) + 'x' })),
-        el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: fmtNum(m.growth_multiplier) })),
-        el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: fmtNum(m.maturity_multiplier) })),
-        el('div', null, el('span', { text: 'Chain multiplier (' + (row.chains || []).length + ' chains)' }), el('b', { class: 'num', text: fmtNum(m.chain_multiplier) })),
+        el('div', null, el('span', { text: 'Global peer median' }), el('b', { class: 'num', text: fmtNum(m.global_median, 2) + 'x' })),
+        el('div', null, el('span', { text: m.category_peers >= 3 ? 'Peer ratio range, 25th–75th (' + m.category_peers + ' live peers in this category)' : 'Peer ratio range, 25th–75th (global ratios: ' + m.category_peers + (m.category_peers === 1 ? ' live peer' : ' live peers') + ' in this category, fewer than 3)' }), el('b', { class: 'num', text: fmtNum(m.peer_q25, 2) + 'x – ' + fmtNum(m.peer_q75, 2) + 'x' })),
         el('div', null, el('span', { text: 'Scale multiplier' }), el('b', { class: 'num', text: fmtNum(m.scale_multiplier) })),
-        el('div', null, el('span', { text: 'Confidence' }), el('b', { class: 'num', text: String(m.confidence) + ' / 100' })),
-        el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
+        el('div', null, el('span', { text: 'Seven-day growth (shown as data, not scored)' }), el('b', { class: 'num', text: fmtPct(row.change_7d) + (row.change_7d === null ? ' (not reported)' : '') })),
+        el('div', null, el('span', { text: 'Age with no token (shown as data, not scored)' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
+        el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(shownImplied(row)) })),
+        el('div', null, el('span', { text: 'Implied range' }), el('b', { class: 'num', text: fmtUsd(shownLow(row)) + ' – ' + fmtUsd(shownHigh(row)) }))
       ),
-      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. This is an estimate from peer valuations, not a price — and not a prediction that a token launches.' })
+      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The range is the spread of peer valuations in this category, not a calibrated interval. This is an estimate from peer valuations, not a price — and not a prediction that a token launches.' })
+    ));
+    dialog.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'Main risk' }),
+      el('p', { text: row.main_risk.charAt(0).toUpperCase() + row.main_risk.slice(1) + '.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Peer comparables' }),
@@ -371,7 +481,9 @@
         ? el('div', { class: 'peers' }, peers.map(function (p) {
             return el('div', null, el('span', { text: p.name }), el('b', { class: 'num', text: (p.mcap_tvl_ratio === null ? 'n/a' : p.mcap_tvl_ratio.toFixed(2) + 'x') + ' · ' + fmtUsd(p.mcap_usd) }));
           }))
-        : el('p', { class: 'sub', text: 'No live-token protocol shares this category, so the row is valued at the global median multiple of ' + fmtNum(m.global_median, 2) + 'x.' })
+        : el('p', { class: 'sub', text: m.category_peers > 0
+            ? m.category_peers + (m.category_peers === 1 ? ' live-token protocol shares' : ' live-token protocols share') + ' this category, but none is among the 24 largest live tokens shown here, so the row’s range uses the global peer ratios.'
+            : 'No live-token protocol shares this category, so the row’s range uses the global peer ratios.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
@@ -394,11 +506,18 @@
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
-    shell.appendChild(controls());
-    shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
+    shell.appendChild(tabBar());
     if (state.tab === 'pre-token') {
+      shell.appendChild(controls());
+      shell.appendChild(boardTable());
       shell.appendChild(modelPanel());
       shell.appendChild(sandboxPanel());
+    } else if (state.tab === 'live') {
+      shell.appendChild(liveTable());
+    } else if (state.tab === 'validation') {
+      shell.appendChild(validationPanel());
+    } else if (state.tab === 'ledger') {
+      shell.appendChild(ledgerPanel());
     }
     app.appendChild(shell);
     app.setAttribute('aria-busy', 'false');
