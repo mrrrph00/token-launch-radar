@@ -1,24 +1,37 @@
-// Held-out validation of the ranking signals (radar-3).
+// Held-out validation of the ranking signals (radar-4).
 //
 // The snapshot is a single date with no token-launch outcomes, so no launch
 // probability can be tested. What can be tested is the one thing the board's
 // value model claims: that a peer multiple predicts a protocol's market cap
 // from its TVL. This module tests that claim on the live-token protocols
 // only, with a time-ordered split: live-token protocols ordered by
-// listed_at, the earlier half fit, the later half held out. Each signal
-// predicts each held-out protocol's market cap as TVL x its predicted
-// multiple, and the score is the median absolute log error (lower is
-// better). The baseline is the global median multiple for every protocol.
-// The placebo is the fit categories' peer multiples shuffled across
-// categories with a fixed seed, so it keeps the same spread of multiples
-// and throws away which category they belong to. A signal is kept only if
-// it beats both the baseline and the placebo on the held-out half.
+// listed_at, the earlier half fit, the later half held out. The score is
+// the median absolute log error (lower is better). The baseline is the
+// global median multiple for every protocol. The placebo is the fit
+// categories' peer multiples shuffled across categories with a fixed seed,
+// so it keeps the same spread of multiples and throws away which category
+// they belong to.
 //
-// The signal definitions under test are radar-2's: peer multiple by
-// category (trimmed median shrunk toward the global median), 7-day growth,
-// maturity by age, chain breadth, and the scale adjustment. Radar-3's board
-// keeps only the signals that pass; the rest are listed with their numbers
-// and do not move any row's value.
+// Two tests run. First, each signal alone, as radar-3 did: each predicts
+// each held-out market cap as TVL x its multiple. Second, the ablation
+// test, which is the one the board is kept by: the full model as
+// implemented (peer multiple x growth x maturity x chain breadth x scale),
+// against the baseline and against the same full model with its peer
+// multiples shuffled, then each signal removed from the full model in turn.
+// A signal is kept only if the full model beats both and removing the
+// signal worsens the full model's error.
+//
+// A correction: radar-3's report said its peer test used the raw category
+// multiple, but fitPeerMultiple below already shrank it toward the global
+// median with radar-2's constants. The gap radar-4 closes is not the
+// shrinkage — it is that radar-3 tested each signal alone while the model
+// applies them together. The ablation result on the median metric keeps the
+// peer multiple, chain breadth and scale, and rejects growth and maturity.
+// The mean absolute log error disagrees (the full model is worse than the
+// baseline on it), so the cross-check is reported beside the median
+// numbers: the peer restoration rests on the median metric with 44
+// held-out protocols, of which only 14 have 3 or more fit peers in their
+// category.
 import { ageDays, quantileSorted, trimmedMedian } from './model.ts';
 import type { Snapshot, SnapshotProtocol, ValidationSummary } from './model.ts';
 
@@ -207,6 +220,65 @@ export function medianAbsLogError(predicted: number[], actual: number[]): number
   return n % 2 === 1 ? errors[mid]! : (errors[mid - 1]! + errors[mid]!) / 2;
 }
 
+/** The mean absolute log error: the cross-check beside the median metric. */
+export function meanAbsLogError(predicted: number[], actual: number[]): number {
+  if (predicted.length === 0) return 0;
+  return predicted.reduce((sum, pred, i) => sum + Math.abs(Math.log(pred / actual[i]!)), 0) / predicted.length;
+}
+
+/** Which factors the full-model prediction applies. */
+export interface FullModelOptions {
+  peer: 'fit' | 'placebo' | 'global';
+  growth: boolean;
+  maturity: boolean;
+  chain: boolean;
+  scale: boolean;
+}
+
+/** The full model as implemented: the peer multiple times the kept and
+ *  rejected factors, each as radar-2 defined it. `peer: 'placebo'` swaps
+ *  the category multiple for its shuffled one; `peer: 'global'` swaps it
+ *  for the global median (the remove-peer ablation). A factor set to false
+ *  is replaced by 1 (its own remove-signal ablation). */
+export function predictFull(
+  p: SnapshotProtocol,
+  asOf: string,
+  stats: FitStats,
+  placebo: Map<string, number>,
+  options: FullModelOptions,
+): number {
+  const peer =
+    options.peer === 'fit'
+      ? fitPeerMultiple(p.category, stats)
+      : options.peer === 'placebo'
+        ? (placebo.get(p.category ?? 'Other') ?? stats.globalMedian)
+        : stats.globalMedian;
+  const growth = options.growth ? growthMultiplier(p) : 1;
+  const maturity = options.maturity ? maturityMultiplier(p, asOf) : 1;
+  const chain = options.chain ? chainMultiplier(p) : 1;
+  const scale = options.scale ? scaleMultiplier(p, stats.medianTvl) : 1;
+  return peer * growth * maturity * chain * scale * p.tvl_usd;
+}
+
+const FULL_OPTIONS: FullModelOptions = { peer: 'fit', growth: true, maturity: true, chain: true, scale: true };
+
+/** The full model with one signal removed: its factor replaced as predictFull does. */
+export function predictWithout(
+  name: string,
+  p: SnapshotProtocol,
+  asOf: string,
+  stats: FitStats,
+  placebo: Map<string, number>,
+): number {
+  const options: FullModelOptions = { ...FULL_OPTIONS };
+  if (name === 'peer multiple by category') options.peer = 'global';
+  else if (name === 'growth') options.growth = false;
+  else if (name === 'maturity') options.maturity = false;
+  else if (name === 'chain breadth') options.chain = false;
+  else if (name === 'scale') options.scale = false;
+  return predictFull(p, asOf, stats, placebo, options);
+}
+
 /** The implied range one held-out protocol gets, by the board's own rule. */
 export function heldOutRange(p: SnapshotProtocol, stats: FitStats): { low: number; high: number } {
   const scale = scaleMultiplier(p, stats.medianTvl);
@@ -296,13 +368,68 @@ export function validate(snapshot: Snapshot): ValidationSummary {
       kept: false,
     },
   ];
+
+  // The ablation test: the full model as implemented, its placebo, and the
+  // full model with each signal removed in turn.
+  const fullPreds = split.test.map((p) => predictFull(p, snapshot.as_of, stats, placebo, FULL_OPTIONS));
+  const fullPlaceboPreds = split.test.map((p) =>
+    predictFull(p, snapshot.as_of, stats, placebo, { ...FULL_OPTIONS, peer: 'placebo' }),
+  );
+  const fullError = medianAbsLogError(fullPreds, actual);
+  const fullPlaceboError = medianAbsLogError(fullPlaceboPreds, actual);
+  const fullModel = {
+    error: round4(fullError),
+    placebo_error: round4(fullPlaceboError),
+    beats_baseline: fullError < baselineError,
+    beats_placebo: fullError < fullPlaceboError,
+  };
+  const ablations = SIGNAL_DEFS.map((def) => {
+    const removeError = medianAbsLogError(
+      split.test.map((p) => predictWithout(def.name, p, snapshot.as_of, stats, placebo)),
+      actual,
+    );
+    return { name: def.name, remove_error: round4(removeError), contributes: removeError > fullError };
+  });
+
+  // The keep rule: the full model must beat both the baseline and its
+  // placebo, and a signal is kept only if removing it worsens the full
+  // model's error. If the full model fails, the board falls back to the
+  // one signal that passes the single-signal test on its own — scale here —
+  // rather than scoring with an unvalidated combination.
+  const singleKept = signals.filter((s) => s.kept).map((s) => s.name);
+  const kept =
+    fullModel.beats_baseline && fullModel.beats_placebo
+      ? ablations.filter((a) => a.contributes).map((a) => a.name)
+      : singleKept.filter((name) => name === 'scale');
+  const rejected = SIGNAL_DEFS.filter((d) => !kept.includes(d.name)).map((d) => d.name);
+
+  // The mean-error cross-check, with the kept model and its placebo.
+  const keptPreds = split.test.map((p) => {
+    const peer = fitPeerMultiple(p.category, stats);
+    const chain = chainMultiplier(p);
+    const scale = scaleMultiplier(p, stats.medianTvl);
+    return peer * chain * scale * p.tvl_usd;
+  });
+  const keptPlaceboPreds = split.test.map((p) => {
+    const peer = placebo.get(p.category ?? 'Other') ?? stats.globalMedian;
+    const chain = chainMultiplier(p);
+    const scale = scaleMultiplier(p, stats.medianTvl);
+    return peer * chain * scale * p.tvl_usd;
+  });
+  const cross_check = {
+    metric: 'mean absolute log error',
+    baseline: round4(meanAbsLogError(bySignal.get('baseline') ?? [], actual)),
+    scale_only: round4(meanAbsLogError(bySignal.get('scale') ?? [], actual)),
+    kept_model: round4(meanAbsLogError(keptPreds, actual)),
+    kept_model_placebo: round4(meanAbsLogError(keptPlaceboPreds, actual)),
+    full_model: round4(meanAbsLogError(fullPreds, actual)),
+  };
+
   let inRange = 0;
   for (const p of split.test) {
     const { low, high } = heldOutRange(p, stats);
     if (p.mcap_usd! >= low && p.mcap_usd! <= high) inRange++;
   }
-  const kept = signals.filter((s) => s.kept).map((s) => s.name);
-  const rejected = SIGNAL_DEFS.filter((d) => !kept.includes(d.name)).map((d) => d.name);
   return {
     split: {
       fit_n: split.fit.length,
@@ -313,6 +440,9 @@ export function validate(snapshot: Snapshot): ValidationSummary {
     baseline_error: round4(baselineError),
     placebo_error: round4(placeboError),
     signals,
+    full_model: fullModel,
+    ablations,
+    cross_check,
     coverage: {
       stated: 0.5,
       observed: round4(inRange / split.test.length),

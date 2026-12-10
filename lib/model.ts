@@ -1,23 +1,40 @@
-// Token Radar model (radar-3): one sealed snapshot in, one ranked board out.
+// Token Radar model (radar-4): one sealed snapshot in, one ranked board out.
 //
 // The angle: no invented launch odds. A single sealed snapshot contains no
 // token-launch outcomes, so no launch probability can be measured from it.
 // The board therefore ranks pre-token protocols by an implied value built
-// only from signals that survived a held-out test on live-token protocols
-// (see lib/validation.ts): the global peer multiple and a scale adjustment.
-// Category multiples, growth, maturity and chain breadth were tested the
-// same way and did not beat both the global-median baseline and a shuffled
-// placebo, so they do not move any row's value. They are still shown where
-// they are facts (the live-token comparables, the peer-ratio range), never
-// as scoring inputs.
+// only from signals that survived a held-out ablation test of the model as
+// implemented (see lib/validation.ts): the category peer multiple, chain
+// breadth, and a scale adjustment. Growth and maturity were tested the same
+// way and did not survive, so they do not move any row's value; they are
+// still shown where they are facts (the 7-day change and the listing age on
+// each row), never as scoring inputs.
 //
-//   implied  = round(effective_tvl x global_median)
+// A correction to radar-3's story: radar-3 said its peer test used the raw
+// category multiple, but its code already shrank the multiple toward the
+// global median with the same constants as radar-2. The real gap was that
+// radar-3 tested each signal alone, while the model applies them together.
+// Radar-4 tests the model as implemented: the full combination against the
+// baseline and a shuffled placebo, then each signal by removing it from the
+// full model. On the median absolute log error the full model beats both
+// (1.5778 against a 1.6017 baseline and a 1.6194 placebo), and removing the
+// peer multiple, chain breadth, or scale worsens it, while removing growth
+// or maturity improves it. The mean absolute log error disagrees — the full
+// model is worse than the baseline on it — so the peer restoration rests on
+// the median metric with 44 held-out protocols, and the README says so.
+//
+//   implied  = round(effective_tvl x peer_multiple x chain_multiplier)
 //   effective_tvl = tvl x (tvl / median_tvl) ^ scale_exponent, with
 //              median_tvl over rankable protocols; the exponent is -0.08,
 //              so a protocol ten times the median TVL is scored on ~83%
 //              of its TVL and sheer size cannot dominate.
-//   global_median = trimmed median of mcap_usd/tvl_usd over live-token
-//              protocols (a market cap on record, not a CEX token).
+//   peer_multiple = the trimmed median of mcap_usd/tvl_usd among
+//              live-token protocols in the same category, shrunk toward
+//              the global trimmed median by peer count:
+//                (n x category median + 8 x global median) / (n + 8),
+//              capped at [0.05, 2.0]; categories with fewer than 3 live
+//              peers use the global median outright.
+//   chain_multiplier = 1 + 0.02 x min(chains - 1, 5), capped at 1.10.
 //   range    = effective_tvl x [q25, q75] of the protocol's category peer
 //              ratios (the global interquartile range where the category
 //              has fewer than 3 live peers), widened where needed so the
@@ -57,17 +74,30 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The model's constants: radar-3 scores with one parameter, the scale exponent. */
+/** The model's constants: radar-4 scores with the peer multiple, chain breadth, and the scale exponent. */
 export interface ModelConstants {
+  peer_shrinkage: number;
+  peer_cap_low: number;
+  peer_cap_high: number;
+  chain_step: number;
+  chain_cap: number;
   scale_exponent: number;
 }
 
 export const MODEL: ModelConstants = {
+  peer_shrinkage: 8,
+  peer_cap_low: 0.05,
+  peer_cap_high: 2.0,
+  chain_step: 0.02,
+  chain_cap: 1.1,
   scale_exponent: -0.08,
 };
 
+/** The signals the board scores with, by the names validation.json uses. */
+export const SCORING_SIGNALS = ['peer multiple by category', 'chain breadth', 'scale'];
+
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many rows the board holds at most (watchlist + early rows below the floor). */
 export const BOARD_MAX_ROWS = 200;
@@ -84,11 +114,13 @@ export interface FarmStep {
 
 /** The model breakdown one board row carries, so the dashboard can show every input. */
 export interface ModelBreakdown {
+  peer_multiple: number;
   global_median: number;
   peer_q25: number;
   peer_q75: number;
   category_peers: number;
   category_median: number;
+  chain_multiplier: number;
   scale_multiplier: number;
   effective_tvl_usd: number;
   age_days: number | null;
@@ -147,12 +179,41 @@ export interface ValidationSignalSummary {
   kept: boolean;
 }
 
+/** One signal's ablation result: the full model's error with that signal removed. */
+export interface AblationSummary {
+  name: string;
+  remove_error: number;
+  contributes: boolean;
+}
+
+/** The full implemented model against the baseline and its own placebo. */
+export interface FullModelSummary {
+  error: number;
+  placebo_error: number;
+  beats_baseline: boolean;
+  beats_placebo: boolean;
+}
+
+/** The mean-error cross-check: the median metric is the pre-registered one,
+ *  the mean is reported beside it because the two disagree here. */
+export interface CrossCheckSummary {
+  metric: string;
+  baseline: number;
+  scale_only: number;
+  kept_model: number;
+  kept_model_placebo: number;
+  full_model: number;
+}
+
 /** The held-out validation, in the shape the dashboard shows and validation.json holds. */
 export interface ValidationSummary {
   split: { fit_n: number; test_n: number; excluded_no_listed_at_n: number; cutoff_listed_at: string };
   baseline_error: number;
   placebo_error: number;
   signals: ValidationSignalSummary[];
+  full_model: FullModelSummary;
+  ablations: AblationSummary[];
+  cross_check: CrossCheckSummary;
   coverage: { stated: number; observed: number; in_range: number; test_n: number; calibrated: boolean };
   kept_signals: string[];
   rejected_signals: string[];
@@ -201,16 +262,6 @@ export class SnapshotError extends Error {
 
 const DAY_MS = 86_400_000;
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
-
-/** The peer-multiple constants for the descriptive comparables (not scoring inputs). */
-const PEER_SHRINKAGE = 8;
-const PEER_CAP_LOW = 0.05;
-const PEER_CAP_HIGH = 2.0;
-
-/** A finite number, else `fallback`. */
-function finite(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-}
 
 /** A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
@@ -281,11 +332,15 @@ export function peerStats(snapshot: Snapshot): PeerStats {
 }
 
 /**
- * A category's peer multiple, for the comparables table only: its trimmed
- * median shrunk toward the global one by peer count. Descriptive, never a
- * scoring input in radar-3 (see the header: the held-out test rejected it).
+ * A category's peer multiple: its trimmed median shrunk toward the global
+ * one by peer count. A scoring input in radar-4 (see the header: the
+ * held-out ablation test kept it).
  */
-export function peerMultiple(category: string | null, stats: PeerStats): { multiple: number; peers: number; categoryMedian: number } {
+export function peerMultiple(
+  category: string | null,
+  stats: PeerStats,
+  model: ModelConstants = MODEL,
+): { multiple: number; peers: number; categoryMedian: number } {
   const peers = stats.byCategory.get(category ?? 'Other') ?? [];
   const n = peers.length;
   const catMedian = trimmedMedian(peers);
@@ -293,10 +348,18 @@ export function peerMultiple(category: string | null, stats: PeerStats): { multi
   if (n < 3) {
     multiple = stats.globalMedian;
   } else {
-    multiple = (n * catMedian + PEER_SHRINKAGE * stats.globalMedian) / (n + PEER_SHRINKAGE);
+    multiple = (n * catMedian + model.peer_shrinkage * stats.globalMedian) / (n + model.peer_shrinkage);
   }
-  multiple = Math.min(PEER_CAP_HIGH, Math.max(PEER_CAP_LOW, multiple));
+  multiple = Math.min(model.peer_cap_high, Math.max(model.peer_cap_low, multiple));
   return { multiple: round4(multiple), peers: n, categoryMedian: round4(catMedian) };
+}
+
+/** The chain-breadth multiplier: 2% per extra chain, capped at 1.10. */
+export function chainMultiplier(protocol: SnapshotProtocol, model: ModelConstants = MODEL): number {
+  return Math.min(
+    model.chain_cap,
+    1 + model.chain_step * Math.min(Math.max(protocol.chains.length - 1, 0), 5),
+  );
 }
 
 /** The 25th/75th percentile peer ratios for a category, or the global ones where it has fewer than 3 peers. */
@@ -314,25 +377,29 @@ export function impliedValue(
   model: ModelConstants = MODEL,
 ): { implied: number; low: number; high: number; breakdown: ModelBreakdown } {
   const age = ageDays(asOf, protocol.listed_at);
+  const { multiple, peers, categoryMedian } = peerMultiple(protocol.category, stats, model);
+  const chainMult = chainMultiplier(protocol, model);
   const scaleMult = Math.pow(protocol.tvl_usd / stats.medianTvl, model.scale_exponent);
   const effectiveTvl = protocol.tvl_usd * scaleMult;
-  const implied = Math.max(1, Math.round(effectiveTvl * stats.globalMedian));
-  const { q25, q75, peers } = peerQuartiles(protocol.category, stats);
+  const implied = Math.max(1, Math.round(effectiveTvl * multiple * chainMult));
+  const { q25, q75 } = peerQuartiles(protocol.category, stats);
   // The range spans the category's middle half of peer ratios, widened
-  // where needed so it contains the point value (the global median).
+  // where needed so it contains the point value (the peer multiple times
+  // the chain multiplier).
   const low = Math.min(implied, Math.max(1, Math.round(effectiveTvl * Math.min(q25, stats.globalMedian))));
   const high = Math.max(implied, Math.round(effectiveTvl * Math.max(q75, stats.globalMedian)));
-  const { categoryMedian } = peerMultiple(protocol.category, stats);
   return {
     implied,
     low,
     high,
     breakdown: {
+      peer_multiple: multiple,
       global_median: round4(stats.globalMedian),
       peer_q25: q25,
       peer_q75: q75,
       category_peers: peers,
       category_median: categoryMedian,
+      chain_multiplier: round4(chainMult),
       scale_multiplier: round4(scaleMult),
       effective_tvl_usd: Math.round(effectiveTvl),
       age_days: age,

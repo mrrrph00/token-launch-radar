@@ -1,4 +1,4 @@
-// Token Radar entry (radar-3, Node 22+, standard library only).
+// Token Radar entry (radar-4, Node 22+, standard library only).
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>),
 // scores every pre-token protocol with the model in lib/model.ts, validates
@@ -17,7 +17,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
+import { boardIssue, buildRadar, dataScript, parseSnapshot, SCORING_SIGNALS } from './lib/model.ts';
 import { validate } from './lib/validation.ts';
 import { buildLedger } from './lib/ledger.ts';
 import { checkIntegrity } from './lib/integrity.ts';
@@ -47,8 +47,21 @@ if (!existsSync(inputFile)) {
 const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
+// The validation runs before the board is built: the board may only score
+// with the signals the ablation test kept. If the kept set ever drifts from
+// the model's scoring signals (a different snapshot, a changed rule), the
+// build fails instead of scoring with an unvalidated combination.
 const validation = validate(snapshot);
+const kept = [...validation.kept_signals].sort();
+const scoring = [...SCORING_SIGNALS].sort();
+if (kept.length !== scoring.length || kept.some((name, i) => name !== scoring[i])) {
+  process.stderr.write(
+    `token radar: validation kept ${validation.kept_signals.join(', ') || 'no signals'}, ` +
+      `but the model scores with ${SCORING_SIGNALS.join(', ')}: refusing to build\n`,
+  );
+  process.exit(1);
+}
+const { board, radar } = buildRadar(snapshot);
 const ledger = buildLedger(snapshot, new Set(board.map((r) => r.slug)));
 const problems = checkIntegrity({ board, snapshot, ledger, totalImpliedUsd: radar.total_implied_usd });
 if (problems.length > 0) {
@@ -79,7 +92,7 @@ function csvField(value: string | number | null): string {
 
 /** The board as CSV: one row per protocol, in rank order. */
 function boardCsv(): string {
-  const header = ['rank', 'slug', 'name', 'category', 'chains', 'tvl_usd', 'change_7d', 'age_days', 'implied_value_usd', 'implied_low_usd', 'implied_high_usd', 'main_risk'];
+  const header = ['rank', 'slug', 'name', 'category', 'chains', 'tvl_usd', 'change_7d', 'age_days', 'peer_multiple', 'chain_multiplier', 'implied_value_usd', 'implied_low_usd', 'implied_high_usd', 'main_risk'];
   const lines = [header.join(',')];
   for (const r of board) {
     lines.push(
@@ -92,6 +105,8 @@ function boardCsv(): string {
         r.tvl_usd,
         r.change_7d,
         r.age_days,
+        r.model.peer_multiple,
+        r.model.chain_multiplier,
         r.implied_value_usd,
         r.implied_low_usd,
         r.implied_high_usd,
@@ -151,7 +166,7 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: validation kept ${validation.kept_signals.join(', ') || 'no signals'}; rejected ${validation.rejected_signals.join(', ') || 'none'}; range coverage ${validation.coverage.in_range}/${validation.coverage.test_n} (${Math.round(validation.coverage.observed * 100)}% vs 50% stated)\n` +
+    `token radar: validation kept ${validation.kept_signals.join(', ') || 'no signals'}; rejected ${validation.rejected_signals.join(', ') || 'none'}; full model ${validation.full_model.error} vs baseline ${validation.baseline_error} and placebo ${validation.full_model.placebo_error}; range coverage ${validation.coverage.in_range}/${validation.coverage.test_n} (${Math.round(validation.coverage.observed * 100)}% vs 50% stated)\n` +
     `token radar: ledger sums to ${ledger.total} protocols in ${ledger.groups.length} groups\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'validation.json')}, ${join(out, 'ledger.json')}, ${join(out, 'board.csv')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );

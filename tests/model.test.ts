@@ -1,4 +1,4 @@
-// Tests for lib/model.ts (radar-3). Run: node --test tests/model.test.ts
+// Tests for lib/model.ts (radar-4). Run: node --test tests/model.test.ts
 // All fixtures below are synthetic test data, written only to check the
 // scoring rules. They are not live values and are never shown as a board.
 import { describe, test } from 'node:test';
@@ -54,7 +54,7 @@ describe('trimmedMedian and quantileSorted', () => {
   });
 });
 
-describe('peerMultiple (descriptive comparables only)', () => {
+describe('peerMultiple (a scoring input)', () => {
   test('shrinks the category median toward the global median', () => {
     const stats = peerStats(snapshot());
     const { multiple, peers } = peerMultiple('Lending', stats);
@@ -76,14 +76,17 @@ describe('peerMultiple (descriptive comparables only)', () => {
   });
 });
 
-describe('impliedValue (radar-3)', () => {
-  test('implied value is effective TVL times the global median', () => {
+describe('impliedValue (radar-4)', () => {
+  test('implied value is effective TVL times the peer multiple times the chain multiplier', () => {
     const stats = peerStats(snapshot());
     const p = protocol({ slug: 'x', tvl_usd: 100_000_000 });
     const { implied, breakdown } = impliedValue(p, '2026-11-14', stats);
-    // Global median of the live ratios 0.2, 0.3, 0.4 is 0.3.
+    // Global median of the live ratios 0.2, 0.3, 0.4 is 0.3, and the
+    // category multiple is 0.3 too; one chain means the chain multiplier is 1.
     assert.equal(breakdown.global_median, 0.3);
-    assert.equal(implied, Math.round(breakdown.effective_tvl_usd * breakdown.global_median));
+    assert.equal(breakdown.peer_multiple, 0.3);
+    assert.equal(breakdown.chain_multiplier, 1);
+    assert.equal(implied, Math.round(breakdown.effective_tvl_usd * breakdown.peer_multiple * breakdown.chain_multiplier));
     // The fixture's median rankable TVL is below 100M, so this protocol's
     // scale multiplier is below 1 and its implied value below 30M.
     assert.ok(breakdown.scale_multiplier < 1);
@@ -108,11 +111,19 @@ describe('impliedValue (radar-3)', () => {
     assert.equal(high, Math.round(breakdown.effective_tvl_usd * Math.max(breakdown.peer_q75, breakdown.global_median)));
   });
 
-  test('growth, maturity and chain breadth do not move the value', () => {
+  test('growth and maturity do not move the value', () => {
     const stats = peerStats(snapshot());
     const base = impliedValue(protocol({ slug: 'x', change_7d: 0, listed_at: '2026-01-01', chains: ['Ethereum'] }), '2026-11-14', stats);
-    const varied = impliedValue(protocol({ slug: 'x', change_7d: 80, listed_at: '2020-01-01', chains: ['Ethereum', 'Solana', 'Base', 'Arbitrum', 'Optimism', 'Polygon'] }), '2026-11-14', stats);
+    const varied = impliedValue(protocol({ slug: 'x', change_7d: 80, listed_at: '2020-01-01', chains: ['Ethereum'] }), '2026-11-14', stats);
     assert.equal(varied.implied, base.implied);
+  });
+
+  test('chain breadth moves the value: six chains pay 10% more than one', () => {
+    const stats = peerStats(snapshot());
+    const one = impliedValue(protocol({ slug: 'x', chains: ['Ethereum'] }), '2026-11-14', stats);
+    const six = impliedValue(protocol({ slug: 'x', chains: ['Ethereum', 'Solana', 'Base', 'Arbitrum', 'Optimism', 'Polygon'] }), '2026-11-14', stats);
+    assert.equal(six.breakdown.chain_multiplier, 1.1);
+    assert.ok(Math.abs(six.implied / one.implied - 1.1) < 0.01);
   });
 });
 

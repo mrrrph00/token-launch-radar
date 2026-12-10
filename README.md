@@ -21,19 +21,23 @@ an exclusion ledger (`lib/ledger.ts`), runs integrity checks
 (`board.csv`), the dashboard and screenshots, and `dossier.json` with
 the vendored make.fun library in `vendor/makefun-board.ts`.
 
-## The model (radar-3)
+## The model (radar-4)
 
 Implied value is what a token would be worth if it launched at the
-valuation the market already gives live-token protocols, applied to the
-protocol's own TVL. In one line:
+valuation the market already gives comparable live-token protocols,
+applied to the protocol's own TVL. In one line:
 
 ```
-implied = round(effective_tvl x global_median)
+implied = round(effective_tvl x peer_multiple x chain_multiplier)
 effective_tvl = tvl x (tvl / median_tvl) ^ -0.08
 ```
 
-- **Global median**: the trimmed median of mcap/TVL over live-token
-  protocols is 0.2460. Every row is valued at this one multiple.
+- **Peer multiple**: the trimmed median of mcap/TVL among live-token
+  protocols in the same category, shrunk toward the global trimmed
+  median (0.2460) by peer count — `(n x category median + 8 x global
+  median) / (n + 8)`, capped at [0.05, 2.0]. Categories with fewer
+  than 3 live peers use the global median outright.
+- **Chain breadth**: `1 + 0.02 x min(chains - 1, 5)`, capped at 1.10.
 - **Scale**: TVL is log-diminishing with exponent -0.08 against the
   median TVL of rankable protocols ($26,834,758), so sheer size cannot
   dominate the ranking.
@@ -48,15 +52,15 @@ effective_tvl = tvl x (tvl / median_tvl) ^ -0.08
 
 The board covers all 40 watchlist protocols (TVL ≥ $50M, no token on
 record) plus the strongest pre-token protocols below the floor by TVL,
-200 rows in all, totalling $3,281,964,317 of implied value. The top
-rows are Steakhouse Financial ($467,706,443), Gauntlet ($280,148,310),
-Veda ($277,816,267), USDD ($193,598,470) and Nonce Capital
-($99,799,207). Live-token protocols are set aside with their market
-caps and mcap/TVL ratios shown as the comparables. Every row carries a
-6-step farm plan derived from its category, chains, TVL and age, with
-costs, times and the main risk for its category — including a step that
-says never to pay to claim a token and to claim only from a link the
-protocol itself publishes.
+200 rows in all, totalling $3,531,277,323 of implied value. The top
+rows are Steakhouse Financial ($514,502,801), Gauntlet ($308,178,542),
+Veda ($305,613,168), USDD ($184,081,996) and Upshift ($106,891,494).
+Live-token protocols are set aside with their market caps and mcap/TVL
+ratios shown as the comparables. Every row carries a 6-step farm plan
+derived from its category, chains, TVL and age, with costs, times and
+the main risk for its category — including a step that says never to
+pay to claim a token and to claim only from a link the protocol itself
+publishes.
 
 Implied value is this entry's own claim, not a prediction of whether
 or when a token launches, and "records no token" is not "has no token".
@@ -83,21 +87,51 @@ absolute log error (lower is better). The full report is in
 | Scale (log-diminishing TVL) | 1.5180 | yes | yes | yes |
 | Placebo (peer multiples shuffled across categories, seed 20261210) | 1.5882 | yes | — | — |
 
-A signal is kept only if it beats both the baseline and the placebo.
-Only scale did, so only scale moves a row's value. The peer multiple,
-growth, maturity and chain breadth are still shown where they are
-facts — the live-token comparables, the peer-ratio range, and each
-row's 7-day change and age — but they do not change any implied value.
+Tested alone, only scale beats both — which is why radar-3 scored
+with scale alone. But the model applies the signals together, not one
+at a time, so radar-4 also tests the full combination and removes each
+signal from it in turn. A signal is kept only if the full model beats
+both the baseline and its placebo and removing the signal makes the
+full model's error worse.
+
+| Model | Median \|log error\| |
+| --- | --- |
+| Full model (peer x growth x maturity x chain x scale) | 1.5778 |
+| Global median baseline | 1.6017 |
+| Full model with peer multiples shuffled (placebo) | 1.6194 |
+
+| Signal removed from the full model | Error without it | Contributes |
+| --- | --- | --- |
+| Peer multiple by category | 1.6194 | yes |
+| Growth (7-day TVL change) | 1.5722 | no |
+| Maturity (age since listing) | 1.5488 | no |
+| Chain breadth | 1.5994 | yes |
+| Scale (log-diminishing TVL) | 1.6267 | yes |
+
+So the board scores with the peer multiple, chain breadth and scale,
+and drops growth and maturity. The rejected signals are still shown
+where they are facts — each row's 7-day change and age — but they do
+not change any implied value.
+
+A correction to radar-3's report: it said the peer test used the raw
+category multiple, but the code already shrank the multiple toward
+the global median with the same constants as radar-2. The gap this
+test closes is testing the signals together instead of alone.
 
 Two cautions the numbers carry. First, peer multiples vary widely:
 in the fit half, the 10th percentile of live-token mcap/TVL was 0.032
 and the 90th was 2.164, so a typical prediction is off by a factor of
-about five (median absolute log error 1.52 for the kept signal); the
+about five (median absolute log error 1.55 for the kept model); the
 point values are rough, which is why every row shows a range. Second,
-the test is weak: only 14 of the 44 held-out protocols had 3 or more
-fit peers in their category, so the category signal was tested on
-little data — and on that subset it did worse still (1.7131 against a
-baseline of 1.6197).
+the mean absolute log error disagrees with the median: on the mean,
+the baseline is 1.8368, scale alone 1.7965, the kept model 1.8516
+(its placebo 1.7931) and the full model 1.8770. The peer restoration
+therefore rests on the median metric with 44 held-out protocols, of
+which only 14 have 3 or more fit peers in their category — and on
+that subset the kept model is worse than the baseline (1.6406 against
+1.6197). `main.ts` refuses to build if the validation's kept set ever
+drifts from the model's scoring signals, so no unvalidated combination
+can be scored by mistake.
 
 ## Exclusion ledger
 
@@ -152,10 +186,11 @@ overflow.
 node --test tests/model.test.ts tests/validation.test.ts tests/ledger.test.ts
 ```
 
-31 tests, all passing. They use synthetic fixtures only, to check the
-scoring rules, the split and keep/reject logic, the range and coverage
-counting, the ledger summation and the integrity checks. They do not
-use live data and their values are never shown as a board.
+37 tests, all passing. They use synthetic fixtures only, to check the
+scoring rules, the split and keep/reject logic, the ablation test and
+the mean-error cross-check, the range and coverage counting, the ledger
+summation and the integrity checks. They do not use live data and their
+values are never shown as a board.
 
 ## Limits
 

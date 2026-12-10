@@ -4,8 +4,9 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  fitPeerMultiple, fitStats, heldOutRange, medianAbsLogError, placeboMap,
-  predictAll, splitLive, validate,
+  fitPeerMultiple, fitStats, heldOutRange, meanAbsLogError,
+  medianAbsLogError, placeboMap, predictAll, predictFull, predictWithout,
+  splitLive, validate,
 } from '../lib/validation.ts';
 import type { Snapshot, SnapshotProtocol } from '../lib/model.ts';
 
@@ -96,6 +97,61 @@ describe('predictAll and placeboMap', () => {
   });
 });
 
+describe('predictFull and the ablation test', () => {
+  test('meanAbsLogError is zero for exact predictions', () => {
+    assert.equal(meanAbsLogError([100, 200], [100, 200]), 0);
+    assert.equal(meanAbsLogError([200], [100]), Math.log(2));
+  });
+
+  test('on the strong fixture the full model beats the baseline and its placebo', () => {
+    const split = splitLive(strongSnapshot());
+    const stats = fitStats(split.fit);
+    const placebo = placeboMap(stats);
+    const actual = split.test.map((p) => p.mcap_usd!);
+    const full = medianAbsLogError(
+      split.test.map((p) => predictFull(p, '2026-11-14', stats, placebo, { peer: 'fit', growth: true, maturity: true, chain: true, scale: true })),
+      actual,
+    );
+    const baseline = medianAbsLogError(
+      split.test.map((p) => predictFull(p, '2026-11-14', stats, placebo, { peer: 'global', growth: false, maturity: false, chain: false, scale: false })),
+      actual,
+    );
+    const shuffled = medianAbsLogError(
+      split.test.map((p) => predictFull(p, '2026-11-14', stats, placebo, { peer: 'placebo', growth: true, maturity: true, chain: true, scale: true })),
+      actual,
+    );
+    assert.ok(full < baseline, `full ${full} should beat baseline ${baseline}`);
+    assert.ok(full < shuffled, `full ${full} should beat placebo ${shuffled}`);
+  });
+
+  test('on the strong fixture removing the peer multiple worsens the full model', () => {
+    const split = splitLive(strongSnapshot());
+    const stats = fitStats(split.fit);
+    const placebo = placeboMap(stats);
+    const actual = split.test.map((p) => p.mcap_usd!);
+    const full = medianAbsLogError(
+      split.test.map((p) => predictFull(p, '2026-11-14', stats, placebo, { peer: 'fit', growth: true, maturity: true, chain: true, scale: true })),
+      actual,
+    );
+    const noPeer = medianAbsLogError(
+      split.test.map((p) => predictWithout('peer multiple by category', p, '2026-11-14', stats, placebo)),
+      actual,
+    );
+    assert.ok(noPeer > full, `without peer ${noPeer} should be worse than full ${full}`);
+  });
+
+  test('predictWithout with an unknown name changes nothing', () => {
+    const split = splitLive(strongSnapshot());
+    const stats = fitStats(split.fit);
+    const placebo = placeboMap(stats);
+    const p = split.test[0]!;
+    assert.equal(
+      predictWithout('not a signal', p, '2026-11-14', stats, placebo),
+      predictFull(p, '2026-11-14', stats, placebo, { peer: 'fit', growth: true, maturity: true, chain: true, scale: true }),
+    );
+  });
+});
+
 describe('validate', () => {
   test('keeps the peer signal on the strong fixture and reports the split', () => {
     const result = validate(strongSnapshot());
@@ -106,6 +162,28 @@ describe('validate', () => {
     assert.ok(result.baseline_error > 0 && result.placebo_error > 0);
     assert.ok(result.coverage.test_n === 24 && result.coverage.in_range >= 0 && result.coverage.in_range <= 24);
     assert.equal(result.coverage.calibrated, false);
+  });
+
+  test('reports the full model, the ablations and the mean-error cross-check', () => {
+    const result = validate(strongSnapshot());
+    assert.ok(result.full_model.error > 0);
+    assert.ok(result.full_model.placebo_error > 0);
+    assert.equal(result.ablations.length, 5);
+    for (const a of result.ablations) {
+      assert.ok(a.remove_error > 0);
+      assert.equal(a.contributes, a.remove_error > result.full_model.error);
+    }
+    assert.ok(Number.isFinite(result.cross_check.baseline));
+    assert.ok(Number.isFinite(result.cross_check.scale_only));
+    assert.ok(Number.isFinite(result.cross_check.kept_model));
+    assert.ok(Number.isFinite(result.cross_check.kept_model_placebo));
+    assert.ok(Number.isFinite(result.cross_check.full_model));
+    // Kept and rejected partition the five tested signals.
+    const all = [...result.kept_signals, ...result.rejected_signals].sort();
+    assert.deepEqual(all, ['chain breadth', 'growth', 'maturity', 'peer multiple by category', 'scale']);
+    // The full model on this fixture beats both comparators.
+    assert.equal(result.full_model.beats_baseline, true);
+    assert.equal(result.full_model.beats_placebo, true);
   });
 
   test('the held-out range contains a protocol valued at its own category ratio', () => {
